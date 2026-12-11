@@ -7,7 +7,7 @@ import { fail } from "@/lib/actions";
 import { cn } from "@/lib/utils";
 import { DEAFEN_SHORTCUT, MUTE_SHORTCUT, QUICK_SHARE_SHORTCUT, WATCH_FULLSCREEN_SHORTCUT } from "@/lib/shortcutLabels";
 import { usesNativeCapture } from "@/media/share";
-import { enableDirectConnection, setConnectionMode } from "@/lib/relay";
+import { enableDirectConnection, fixFirewallAndReconnect, setConnectionMode } from "@/lib/relay";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Slider } from "@/components/ui/slider";
@@ -397,9 +397,17 @@ function Privacy() {
     setBusy(true);
     setMsg(null);
     try {
-      const res = await call("fix_firewall");
-      setFw(res);
-      setMsg(res.allowed ? "Windows Güvenlik Duvarı izni eklendi." : "Güvenlik duvarı izni doğrulanamadı.");
+      const res = await fixFirewallAndReconnect();
+      if (res) setDiag(res);
+      const fwNow = await call("firewall_status");
+      setFw(fwNow);
+      setMsg(
+        fwNow.allowed
+          ? res && res.direct_peers > 0
+            ? `Güvenlik duvarı izni eklendi (${res.direct_peers} doğrudan, ${res.relay_peers} relay).`
+            : "Windows Güvenlik Duvarı izni eklendi ve doğrudan bağlantı yoklandı."
+          : "Güvenlik duvarı izni doğrulanamadı.",
+      );
     } catch (e) {
       setMsg(errText(e));
     } finally {
@@ -424,7 +432,21 @@ function Privacy() {
                 key={m}
                 type="button"
                 disabled={busy}
-                onClick={() => void setConnectionMode(m, false).catch(fail)}
+                onClick={() => {
+                  setBusy(true);
+                  setMsg(null);
+                  void setConnectionMode(m, false)
+                    .then((res) => {
+                      if (res) setDiag(res);
+                      refreshDiag();
+                    })
+                    .catch((e) => {
+                      setMsg(errText(e));
+                      fail(e);
+                      refreshDiag();
+                    })
+                    .finally(() => setBusy(false));
+                }}
                 className={cn(
                   "rounded-md px-2.5 py-2 text-left transition-colors",
                   mode === m ? "bg-paper-2 text-ink-1 ring-1 ring-copper/60" : "text-ink-3 hover:bg-paper-2/60 hover:text-ink-1",
@@ -439,6 +461,9 @@ function Privacy() {
             <p className="mt-2 text-xs text-ink-3">Relay şart bir halka için açıldı; o halkadan ayrılınca kendiliğinden kapanır.</p>
           )}
         </div>
+        <Row label="P2P ağaç yayın aktarımı" desc="3+ izleyicide yüksek bitrate yayınları doğrudan bağlı eşler arasında dağıtır (4K/yüksek FPS).">
+          <Switch checked={settings.stream_tree ?? true} onCheckedChange={(v) => saveSettings({ stream_tree: v })} aria-label="P2P ağaç yayın aktarımı" />
+        </Row>
         <ConnExplainer className="border-b border-line py-2.5" />
       </Group>
 

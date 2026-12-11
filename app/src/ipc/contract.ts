@@ -170,6 +170,7 @@ export interface Settings {
   mic_gain_db: number;
   voice_quality: VoiceQuality;
   connection_mode: ConnectionMode;
+  stream_tree: boolean;
   echo_cancellation: boolean;
   /** Push-to-talk instead of voice activity. */
   push_to_talk: boolean;
@@ -221,6 +222,8 @@ export interface Snapshot {
   voice: { space: Id; channel: Id; muted: boolean; deafened: boolean } | null;
   /** true once the network endpoint is up */
   online: boolean;
+  stream_routes: Record<Id, Id | null>;
+  stream_tree_stats: [number, number] | null;
 }
 
 export interface ProfileView {

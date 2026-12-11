@@ -1,8 +1,11 @@
 import { useEffect, useState } from "react";
-import { AppWindow, Gauge, LoaderCircle, Monitor } from "lucide-react";
+import { AppWindow, Gauge, LoaderCircle, Monitor, ShieldAlert, Wifi } from "lucide-react";
 import { DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
+import { Switch } from "@/components/ui/switch";
 import { call, errText, type CaptureSource } from "@/ipc";
+import { useApp } from "@/state/store";
+import { enableDirectConnection } from "@/lib/relay";
 import { cancelShareStart, PRESETS, startShare, usesNativeCapture, type SharePreset, type ShareSurface } from "@/media/share";
 import { pickEncoderConfig } from "@/media/codec";
 
@@ -31,7 +34,19 @@ export function ShareSheet({ onDone }: { onDone: () => void }) {
   const [loading, setLoading] = useState(usesNativeCapture);
   const [loadError, setLoadError] = useState<string>();
   const [starting, setStarting] = useState(false);
+  const [directBusy, setDirectBusy] = useState(false);
   const [error, setError] = useState<string>();
+  const snap = useApp((s) => s.snap!);
+  const voice = snap.voice;
+  const space = snap.spaces.find((s) => s.id === voice?.space);
+  const room = space?.channels.find((c) => c.id === voice?.channel);
+  const roomPeers =
+    room?.voice
+      .map((id) => space?.members.find((m) => m.id === id))
+      .filter((m): m is NonNullable<typeof m> => !!m && m.id !== snap.me.id) ?? [];
+  const relayBlocked =
+    snap.active_relay_only || !!space?.relay_required || (roomPeers.length > 0 && roomPeers.every((m) => m.conn === "relay"));
+  const streamTree = snap.settings.stream_tree ?? true;
   const visible = sources.filter((item) => item.kind === choice.surface);
   const selected = visible.find((item) => item.id === source);
 
@@ -156,11 +171,68 @@ export function ShareSheet({ onDone }: { onDone: () => void }) {
         {choice.preset === "maximum" && <p className="text-2xs text-ink-3">Kaynağın çözünürlüğü ve yenileme hızı hedeflenir. Cihaz ve bağlantıya göre kalite ayarlanır.</p>}
       </div>
 
+      <div className="flex items-center justify-between gap-3 rounded-lg border border-line bg-paper-0/70 px-3 py-2">
+        <div className="min-w-0">
+          <div className="text-xs font-medium text-ink-1">P2P Ağaç Yayın Aktarımı</div>
+          <p className="text-[11px] text-ink-3">3+ izleyicide yükleme yükünü doğrudan bağlı eşler arasında dağıtır (4K/yüksek FPS).</p>
+        </div>
+        <Switch
+          checked={streamTree}
+          disabled={starting || relayBlocked}
+          aria-label="P2P ağaç yayın aktarımı"
+          onCheckedChange={(v) => {
+            const next = { ...snap.settings, stream_tree: v };
+            useApp.setState((s) => (s.snap ? { snap: { ...s.snap, settings: next } } : {}));
+            void call("set_settings", { settings: next }).catch((e) => setError(errText(e)));
+          }}
+        />
+      </div>
+
+      {relayBlocked && (
+        <div className="space-y-2 rounded-lg border border-warn/40 bg-paper-0 p-3 text-xs">
+          <div className="flex items-center gap-1.5 font-semibold text-warn">
+            <ShieldAlert className="size-4 shrink-0" />
+            <span>Relay bağlantısında ekran paylaşımı devre dışı</span>
+          </div>
+          <p className="leading-relaxed text-ink-2">
+            Aktarma sunucusu (Relay) üzerinden yüksek hızlı video yayını ses paketlerini boğup bağlantıyı koparabilir. Yayın açmak için doğrudan P2P bağlantıya geçmelisin.
+          </p>
+          <p className="rounded bg-paper-2 px-2 py-1.5 text-[11px] text-warn">
+            Güvenlik uyarısı: Doğrudan bağlantı IP adresini odadaki kişilerle paylaşır. Güvendiğin kişilerin olmadığı bir kanaldaysan doğrudan bağlantıya geçmen güvenli değildir.
+          </p>
+          {space?.relay_required ? (
+            <p className="text-[11px] text-ink-3">Bu halka kurucu tarafından “Yalnızca Relay” olarak kilitlendiği için doğrudan bağlanılamaz.</p>
+          ) : (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={directBusy}
+              onClick={async () => {
+                setDirectBusy(true);
+                setError(undefined);
+                try {
+                  const res = await enableDirectConnection();
+                  if (res && res.direct_peers === 0) {
+                    setError("Doğrudan P2P yolu henüz açılamadı (karşı taraf IP gizliyor veya simetrik NAT arkasında olabilir).");
+                  }
+                } catch (e) {
+                  setError(errText(e));
+                } finally {
+                  setDirectBusy(false);
+                }
+              }}
+            >
+              <Wifi className="size-3.5" /> {directBusy ? "Bağlanılıyor…" : "Güvenlik Duvarı İzni & Doğrudan Bağlan"}
+            </Button>
+          )}
+        </div>
+      )}
+
       {error && <p role="alert" className="text-xs text-danger">{error}</p>}
       <div className="flex items-center justify-end gap-2 border-t border-line pt-3">
         <Button variant="secondary" onClick={() => { cancelShareStart(); onDone(); }}>İptal</Button>
         <Button
-          disabled={starting || (usesNativeCapture && (loading || !!loadError || !selected))}
+          disabled={relayBlocked || starting || (usesNativeCapture && (loading || !!loadError || !selected))}
           aria-busy={starting}
           onClick={async () => {
             setStarting(true);

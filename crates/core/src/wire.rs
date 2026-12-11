@@ -18,8 +18,12 @@ pub const DG_VOICE: u8 = 1;
 pub const DG_STREAM_AUDIO: u8 = 2;
 /// A peer's own connection quality, every 2 s. Older clients ignore unknown datagram tags.
 pub const DG_LINK: u8 = 3;
+/// Tree-forwarded screen-share audio: `[DG_STREAM_AUDIO_FWD, sharer (32B), orig_dg...]`.
+pub const DG_STREAM_AUDIO_FWD: u8 = 4;
 /// Uni-stream tag for screen share GOPs.
 pub const UNI_STREAM: u8 = b'S';
+/// Uni-stream tag for tree-forwarded screen share GOPs: `[UNI_STREAM_FWD, sharer (32B), packets...]`.
+pub const UNI_STREAM_FWD: u8 = b'T';
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bucket {
@@ -100,6 +104,18 @@ pub enum Frame {
     },
     /// Watcher asks the sharer for a key frame.
     Keyframe,
+    /// Sharer assigns a Tier-1 watcher to forward `sharer`'s stream to `children`.
+    StreamForward {
+        sharer: Id,
+        children: Vec<Id>,
+    },
+    /// Sharer informs a watcher of its delivery path (`None` = direct, `Some(parent)` = via forwarder).
+    StreamRoute {
+        sharer: Id,
+        via: Option<Id>,
+    },
+    /// Child watcher requests direct delivery from the sharer if its forwarding parent fails.
+    WatchDirect,
 }
 
 pub async fn write_frame(s: &mut SendStream, f: &Frame) -> Result<()> {

@@ -246,6 +246,9 @@ function StreamTile({
   const meId = useApp((s) => s.snap!.me.id);
   const local = useApp((s) => s.localStream);
   const native = useApp((s) => s.nativeShare);
+  const via = useApp((s) => s.snap?.stream_routes?.[member] ?? null);
+  const treeStats = useApp((s) => (member === meId ? s.snap?.stream_tree_stats ?? null : null));
+  const viaName = via ? memberOf(space, via)?.name ?? "eş" : null;
   const tileRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -325,6 +328,16 @@ function StreamTile({
         <span className="flex items-center gap-1.5">
           <span className="size-1.5 rounded-full bg-live" />
           <span className="font-medium">{self ? "Senin ekranın" : name}</span>
+          {viaName && (
+            <span className="rounded bg-black/45 px-1.5 py-0.5 text-[10px] text-copper-2">
+              {viaName} üzerinden P2P
+            </span>
+          )}
+          {treeStats && treeStats[1] > 0 && (
+            <span className="num rounded bg-black/45 px-1.5 py-0.5 font-mono text-[10px] text-live">
+              Ağaç: {treeStats[0]}+{treeStats[1]}
+            </span>
+          )}
         </span>
         {dims && <span className="num rounded bg-black/40 px-1.5 py-0.5 font-mono text-[10px]">{dims.w}×{dims.h}</span>}
       </div>

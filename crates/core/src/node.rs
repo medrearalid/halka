@@ -83,7 +83,15 @@ pub(crate) struct St {
     pub joins: HashMap<Id, PendingJoin>,
     pub watchers: HashMap<Id, Watcher>,
     pub stream_config: Option<Arc<Vec<u8>>>,
+    /// Sharer side: `child_watcher -> parent_forwarder` for tree-forwarded watchers.
+    pub stream_tree: HashMap<Id, Id>,
     pub watching: HashMap<Id, (StreamSink, Arc<Mutex<Option<u64>>>)>,
+    /// Watcher side: `sharer -> parent_forwarder` when receiving via tree relay.
+    pub stream_via: HashMap<Id, Id>,
+    /// Tier-1 forwarder side: `sharer -> child -> packet_sender`.
+    pub forward_out: HashMap<Id, HashMap<Id, mpsc::Sender<WatchPacket>>>,
+    /// Tier-1 forwarder side: latest config packet per `sharer`.
+    pub forward_config: HashMap<Id, Arc<Vec<u8>>>,
     pub online: bool,
     /// Local mic test outside rooms (settings meter); sends nothing.
     pub mic_test: Option<Voice>,
@@ -217,7 +225,11 @@ impl Node {
                 joins: HashMap::new(),
                 watchers: HashMap::new(),
                 stream_config: None,
+                stream_tree: HashMap::new(),
                 watching: HashMap::new(),
+                stream_via: HashMap::new(),
+                forward_out: HashMap::new(),
+                forward_config: HashMap::new(),
                 online: false,
                 mic_test: None,
                 uploads: HashMap::new(),
@@ -251,7 +263,11 @@ impl Node {
             st.mic_test = None;
             st.peers.clear();
             st.watchers.clear();
+            st.stream_tree.clear();
             st.watching.clear();
+            st.stream_via.clear();
+            st.forward_out.clear();
+            st.forward_config.clear();
         }
         self.0.voice_targets.write().clear();
         self.0.ep.close().await;
@@ -275,6 +291,16 @@ impl Node {
                 profiles.entry(id).or_insert_with(|| profile.view());
             }
         }
+        let stream_routes: HashMap<Id, Option<Id>> = st
+            .watching
+            .keys()
+            .map(|sharer| (*sharer, st.stream_via.get(sharer).copied()))
+            .collect();
+        let stream_tree_stats = st
+            .voice
+            .as_ref()
+            .filter(|v| v.streaming)
+            .map(|_| (st.watchers.len() as u32, st.stream_tree.len() as u32));
         Snapshot {
             active_relay_only: i.active_relay_only,
             profiles,
@@ -292,6 +318,8 @@ impl Node {
                 deafened: v.deafened,
             }),
             online: st.online,
+            stream_routes,
+            stream_tree_stats,
         }
     }
 
@@ -827,13 +855,7 @@ impl Node {
     }
 
     pub async fn force_direct_reconnect(&self) -> api::NetworkDiagnostics {
-        let i = self.0.clone();
-        if !i.active_relay_only {
-            i.ep.network_change().await;
-            // Give iroh's endpoint a short window to probe direct UDP paths and refresh net_report.
-            tokio::time::sleep(std::time::Duration::from_millis(650)).await;
-        }
-        i.emit(Event::Changed);
+        crate::net::dial_missing_and_reprobe(&self.0).await;
         self.network_diagnostics()
     }
 
@@ -899,11 +921,19 @@ impl Node {
         if let Some(e) = st.mic_test.as_ref() {
             e.apply(&voice_opts(&s));
         }
+        let reprobe =
+            !i.active_relay_only && s.connection_mode == crate::api::ConnectionMode::DirectOnly;
         st.settings = s;
         if st.voice.is_some() {
             crate::net::voice_changed(i, &mut st); // re-pan for the spatial audio switch
         }
         drop(st);
+        if reprobe {
+            let i = i.clone();
+            tokio::spawn(async move {
+                crate::net::dial_missing_and_reprobe(&i).await;
+            });
+        }
         i.emit(Event::Changed);
         Ok(())
     }
@@ -921,6 +951,7 @@ impl Node {
             st.spaces[&v.space].state.can_in(&self.0.me, &v.channel, Perms::STREAM),
             "bu odada yayın yetkin yok"
         );
+        check_stream_network(&self.0, &st, v.space, v.channel)?;
         Ok(v.channel)
     }
 
@@ -938,8 +969,10 @@ impl Node {
                 .can_in(&i.me, &v.channel, Perms::STREAM),
             "bu odada yayın yetkin yok"
         );
+        check_stream_network(i, &st, v.space, v.channel)?;
         st.voice.as_mut().expect("checked").streaming = true;
         st.stream_config = None;
+        st.stream_tree.clear();
         crate::net::voice_changed(i, &mut st);
         drop(st);
         i.emit(Event::Changed);
@@ -1019,7 +1052,7 @@ impl Node {
         if channel.is_some_and(|channel| st.voice.as_ref().is_none_or(|v| v.channel != channel)) {
             return;
         }
-        stop_stream_locked(&mut st);
+        stop_stream_locked(i.me, &mut st);
         crate::net::voice_changed(i, &mut st);
         drop(st);
         i.emit(Event::Changed);
@@ -1044,12 +1077,16 @@ impl Node {
             .try_send(Frame::Watch { on: true })
             .ok()
             .context("bağlantı meşgul")?;
+        st.stream_via.remove(&member);
         st.watching.insert(member, (sink, Arc::new(Mutex::new(None))));
         Ok(())
     }
 
     pub fn unwatch(&self, member: Id) {
         let mut st = self.0.st.lock();
+        st.stream_via.remove(&member);
+        st.forward_out.remove(&member);
+        st.forward_config.remove(&member);
         if st.watching.remove(&member).is_some()
             && let Some(p) = st.peers.get(&member)
         {
@@ -1181,22 +1218,70 @@ pub(crate) fn author(i: &Inner, st: &mut St, space: Id, body: OpBody) -> Result<
     Ok(id)
 }
 
-pub(crate) fn stop_stream_locked(st: &mut St) {
+pub(crate) fn stop_stream_locked(me: Id, st: &mut St) {
     if let Some(v) = st.voice.as_mut() {
         v.streaming = false;
     }
+    for parent in st.stream_tree.values().copied().collect::<BTreeSet<Id>>() {
+        if let Some(p) = st.peers.get(&parent) {
+            let _ = p.tx.try_send(Frame::StreamForward {
+                sharer: me,
+                children: Vec::new(),
+            });
+        }
+    }
     st.watchers.clear();
+    st.stream_tree.clear();
     st.stream_config = None;
+}
+
+pub(crate) fn check_stream_network(i: &Inner, st: &St, space: Id, channel: Id) -> Result<()> {
+    ensure!(
+        !i.active_relay_only,
+        "Relay modunda ekran paylaşımı devre dışı. Yayın için doğrudan bağlantıya geç (yalnızca güvendiğin kanallarda kullan)."
+    );
+    ensure!(
+        !st.spaces[&space].state.relay_required,
+        "Bu halka yalnızca relay kuralına sahip; güvenlik gereği ekran paylaşımı kapalı."
+    );
+    let mut room_peers = 0usize;
+    let mut direct_peers = 0usize;
+    let mut settled_relay = false;
+    for ((sp, m), p) in &st.presence {
+        if *sp == space && p.channel == channel && *m != i.me
+            && let Some(peer) = st.peers.get(m)
+        {
+            room_peers += 1;
+            if crate::net::path_info(&peer.conn).0 == ConnKind::Direct {
+                direct_peers += 1;
+            } else if peer.connected_at.elapsed() >= std::time::Duration::from_secs(2)
+                && peer.conn.paths().iter().any(|path| path.is_relay())
+            {
+                settled_relay = true;
+            }
+        }
+    }
+    ensure!(
+        room_peers == 0 || direct_peers > 0 || !settled_relay,
+        "Odadaki eşlere yalnızca relay üzerinden bağlısın. Yayın açmak sesi kesebilir; doğrudan bağlantıya geç (güvendiğin bir kanal değilse önerilmez)."
+    );
+    Ok(())
 }
 
 pub(crate) fn leave_voice_locked(i: &Inner, st: &mut St) {
     if st.voice.is_none() {
         return;
     }
-    stop_stream_locked(st);
+    stop_stream_locked(i.me, st);
     let watching: Vec<Id> = st.watching.keys().copied().collect();
     for m in watching {
         st.watching.remove(&m);
+        st.stream_via.remove(&m);
+        st.forward_out.remove(&m);
+        st.forward_config.remove(&m);
+        if let Some(p) = st.peers.get(&m) {
+            let _ = p.tx.try_send(Frame::Watch { on: false });
+        }
         i.emit(Event::StreamEnded(m));
     }
     let space = st.voice.as_ref().map(|v| v.space);

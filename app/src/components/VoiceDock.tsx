@@ -4,7 +4,7 @@ import { call, errText, type AudioStats, type ChannelView, type FirewallStatus, 
 import { useApp } from "@/state/store";
 import { has } from "@/lib/space";
 import { joinVoice, leaveVoice, shareScreen, toggleDeafen, toggleMute } from "@/lib/actions";
-import { enableDirectConnection } from "@/lib/relay";
+import { enableDirectConnection, fixFirewallAndReconnect } from "@/lib/relay";
 import { relayReasonText } from "@/lib/link";
 import { cn } from "@/lib/utils";
 import { DEAFEN_SHORTCUT, MUTE_SHORTCUT, QUICK_SHARE_SHORTCUT } from "@/lib/shortcutLabels";
@@ -21,6 +21,8 @@ export function VoiceDock({ space, channel }: { space: SpaceView; channel: Chann
   const v = useApp((s) => s.snap!.voice);
   const settings = useApp((s) => s.snap!.settings);
   const sharing = useApp((s) => s.nativeShare || !!s.localStream);
+  const treeStats = useApp((s) => s.snap?.stream_tree_stats ?? null);
+  const activeRelayOnly = useApp((s) => s.snap?.active_relay_only ?? false);
   const spatial = settings.spatial_audio;
   const joined = v?.channel === channel.id;
   const q: VoiceQuality = settings.voice_quality ?? "clear";
@@ -60,9 +62,12 @@ export function VoiceDock({ space, channel }: { space: SpaceView; channel: Chann
     );
 
   const on = "bg-danger-soft text-danger hover:bg-danger-soft hover:text-danger";
-  const roomRelays = channel.voice
+  const roomPeers = channel.voice
     .map((id) => space.members.find((m) => m.id === id))
-    .filter((m): m is NonNullable<typeof m> => !!m && m.conn === "relay");
+    .filter((m): m is NonNullable<typeof m> => !!m && m.conn !== "self");
+  const roomRelays = roomPeers.filter((m) => m.conn === "relay");
+  const relayBlocked =
+    activeRelayOnly || space.relay_required || (roomPeers.length > 0 && roomPeers.every((m) => m.conn === "relay"));
 
   return (
     <div role="toolbar" aria-label="Ses kontrolleri" className="glass enter flex items-center gap-0.5 rounded-full p-1">
@@ -79,12 +84,24 @@ export function VoiceDock({ space, channel }: { space: SpaceView; channel: Chann
         {v.deafened ? <HeadphoneOff /> : <Headphones />}
       </IconBtn>
       <IconBtn
-        label={sharing ? "Paylaşımı durdur" : "Ekranı paylaş"}
+        label={
+          sharing
+            ? treeStats && treeStats[1] > 0
+              ? `Paylaşımı durdur · Ağaç (${treeStats[0]} doğrudan + ${treeStats[1]} aktarım)`
+              : "Paylaşımı durdur"
+            : relayBlocked
+            ? "Relay bağlantısında yayın kapalı — doğrudan bağlanmak için tıkla"
+            : "Ekranı paylaş"
+        }
         shortcut={usesNativeCapture ? QUICK_SHARE_SHORTCUT : undefined}
         onClick={shareScreen}
         disabled={!has(space, "stream")}
         aria-pressed={sharing}
-        className={cn(dockBtn, sharing && "bg-copper-soft text-copper hover:bg-copper-soft hover:text-copper")}
+        className={cn(
+          dockBtn,
+          sharing && "bg-copper-soft text-copper hover:bg-copper-soft hover:text-copper",
+          !sharing && relayBlocked && "text-warn/70 hover:text-warn",
+        )}
       >
         <MonitorUp />
       </IconBtn>
@@ -184,12 +201,18 @@ export function VoiceDock({ space, channel }: { space: SpaceView; channel: Chann
                 disabled={netBusy}
                 onClick={() => {
                   setNetBusy(true);
-                  void call("fix_firewall")
+                  void fixFirewallAndReconnect()
                     .then((r) => {
-                      setFw(r);
-                      useApp.getState().toast("info", "Güvenlik duvarı izni eklendi");
+                      if (r) setDiag(r);
+                      loadNet();
+                      useApp
+                        .getState()
+                        .toast("info", r && r.direct_peers > 0 ? `İzin eklendi · ${r.direct_peers} doğrudan eş` : "Güvenlik duvarı izni eklendi ve yoklandı");
                     })
-                    .catch((e) => useApp.getState().toast("error", errText(e)))
+                    .catch((e) => {
+                      useApp.getState().toast("error", errText(e));
+                      loadNet();
+                    })
                     .finally(() => setNetBusy(false));
                 }}
               >

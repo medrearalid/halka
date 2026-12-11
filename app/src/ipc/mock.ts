@@ -188,6 +188,7 @@ export function createMockBackend(): Backend {
     mic_gain_db: 0,
     voice_quality: "clear",
     connection_mode: activeRelayOnly ? "relay_only" : "auto",
+    stream_tree: true,
     echo_cancellation: true,
     push_to_talk: false,
     ptt_key: "KeyV",
@@ -270,6 +271,8 @@ export function createMockBackend(): Backend {
     settings: { ...settings, relays: [...settings.relays] },
     voice: voice && { ...voice },
     online: true,
+    stream_routes: {},
+    stream_tree_stats: myStreaming ? [1, 0] : null,
   });
 
   const sp = (id: Id) => {

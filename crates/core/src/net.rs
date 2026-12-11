@@ -155,7 +155,7 @@ pub(crate) fn spawn_background(i: &Arc<Inner>) {
                     let mut stale = Vec::new();
                     for peer in st.peers.values() {
                         let _ = peer.conn.send_datagram(dg.clone());
-                        if peer.last_rx.elapsed() > Duration::from_secs(16) {
+                        if peer.last_rx.elapsed() > Duration::from_secs(28) {
                             stale.push(peer.conn.clone());
                         }
                     }
@@ -180,6 +180,23 @@ pub(crate) fn spawn_background(i: &Arc<Inner>) {
                     p.emit(Event::StreamCongested);
                 }
             }
+            if n % 400 == 0 && !p.active_relay_only {
+                let need_reprobe = {
+                    let st = p.st.lock();
+                    st.settings.connection_mode == crate::api::ConnectionMode::DirectOnly
+                        && st.peers.values().any(|peer| {
+                            path_info(&peer.conn).0 == ConnKind::Relay
+                                && !peer.link.as_ref().is_some_and(|(l, _)| l.hidden_ip)
+                                && peer.connected_at.elapsed() > Duration::from_secs(6)
+                        })
+                };
+                if need_reprobe {
+                    let ep = p.ep.clone();
+                    tokio::spawn(async move {
+                        ep.network_change().await;
+                    });
+                }
+            }
             if n % (RESYNC_EVERY.as_millis() as u64 / 50) == 0 {
                 let mut st = p.st.lock();
                 sync_peer_spaces(&p, &mut st);
@@ -190,6 +207,85 @@ pub(crate) fn spawn_background(i: &Arc<Inner>) {
             }
         }
     });
+}
+
+/// Force an immediate dial to all disconnected members (bypassing backoff), refresh
+/// iroh's network report / UDP hole-punching, and in `DirectOnly` mode re-dial any
+/// non-`hidden_ip` peer still on Relay.
+pub(crate) async fn dial_missing_and_reprobe(i: &Arc<Inner>) {
+    if i.ep.is_closed() || i.active_relay_only {
+        return;
+    }
+    let missing: Vec<Id> = {
+        let st = i.st.lock();
+        let mut t = BTreeSet::new();
+        for log in st
+            .spaces
+            .values()
+            .filter(|l| !l.state.locked(i.active_relay_only))
+        {
+            t.extend(
+                log.state
+                    .members
+                    .keys()
+                    .filter(|m| **m != i.me && !st.peers.contains_key(m))
+                    .copied(),
+            );
+        }
+        t.into_iter().collect()
+    };
+    for m in missing {
+        let i = i.clone();
+        tokio::spawn(async move {
+            let _ = dial(&i, m, None).await;
+        });
+    }
+
+    i.ep.network_change().await;
+
+    for _ in 0..6 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let settled_direct = {
+            let st = i.st.lock();
+            !st.peers.is_empty()
+                && st.peers.values().all(|p| {
+                    path_info(&p.conn).0 == ConnKind::Direct
+                        || p.link.as_ref().is_some_and(|(l, _)| l.hidden_ip)
+                })
+        };
+        if settled_direct {
+            break;
+        }
+    }
+
+    let redial: Vec<(Id, Connection)> = {
+        let st = i.st.lock();
+        if st.settings.connection_mode == crate::api::ConnectionMode::DirectOnly {
+            st.peers
+                .iter()
+                .filter(|(_, p)| {
+                    path_info(&p.conn).0 == ConnKind::Relay
+                        && !p.link.as_ref().is_some_and(|(l, _)| l.hidden_ip)
+                })
+                .map(|(id, p)| (*id, p.conn.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        }
+    };
+    if !redial.is_empty() {
+        for (m, conn) in redial {
+            conn.close(0u32.into(), b"direct-reprobe");
+            let i = i.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let _ = dial(&i, m, None).await;
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(900)).await;
+    }
+
+    i.emit(Event::Changed);
 }
 
 pub(crate) fn remote_addr(c: &Connection) -> iroh::EndpointAddr {
@@ -298,7 +394,12 @@ pub(crate) fn sync_peer_spaces(i: &Inner, st: &mut St) {
 pub(crate) async fn dial(i: &Arc<Inner>, m: Id, join: Option<wire::JoinReq>) -> Result<()> {
     let spaces = {
         let st = i.st.lock();
-        if st.peers.contains_key(&m) && join.is_none() {
+        if st
+            .peers
+            .get(&m)
+            .is_some_and(|p| p.conn.close_reason().is_none())
+            && join.is_none()
+        {
             return Ok(());
         }
         shared_spaces(i, &st, &m)
@@ -586,7 +687,24 @@ async fn run_peer(
     {
         st.peers.remove(&remote);
         st.presence.retain(|(_, m), _| *m != remote);
-        st.watchers.remove(&remote);
+        detach_watcher(&i, &mut st, remote);
+        st.forward_out.remove(&remote);
+        st.forward_config.remove(&remote);
+        for children in st.forward_out.values_mut() {
+            children.remove(&remote);
+        }
+        let broken_sharers: Vec<Id> = st
+            .stream_via
+            .iter()
+            .filter(|(_, via)| **via == remote)
+            .map(|(s, _)| *s)
+            .collect();
+        for s in broken_sharers {
+            st.stream_via.remove(&s);
+            if st.watching.contains_key(&s) {
+                send_to(&st, s, Frame::WatchDirect);
+            }
+        }
         if st.watching.remove(&remote).is_some() {
             i.emit(Event::StreamEnded(remote));
         }
@@ -930,13 +1048,15 @@ fn handle(i: &Arc<Inner>, remote: Id, f: Frame) -> Result<()> {
                     // one voice room at a time per member
                     st.presence.retain(|(_, m), _| *m != remote);
                     if !p.streaming {
-                        st.watchers.remove(&remote);
+                        detach_watcher(i, &mut st, remote);
+                        st.forward_out.remove(&remote);
+                        st.forward_config.remove(&remote);
                     }
                     st.presence.insert((space, remote), p);
                 }
                 None => {
                     st.presence.remove(&(space, remote));
-                    st.watchers.remove(&remote);
+                    detach_watcher(i, &mut st, remote);
                 }
             }
             // a sharer that stopped (or left) ends our view
@@ -944,8 +1064,13 @@ fn handle(i: &Arc<Inner>, remote: Id, f: Frame) -> Result<()> {
                 .presence
                 .get(&(space, remote))
                 .is_some_and(|p| p.streaming);
-            if !still && st.watching.remove(&remote).is_some() {
-                i.emit(Event::StreamEnded(remote));
+            if !still {
+                st.stream_via.remove(&remote);
+                st.forward_out.remove(&remote);
+                st.forward_config.remove(&remote);
+                if st.watching.remove(&remote).is_some() {
+                    i.emit(Event::StreamEnded(remote));
+                }
             }
             voice_changed_quiet(i, &mut st);
             drop(st);
@@ -953,36 +1078,76 @@ fn handle(i: &Arc<Inner>, remote: Id, f: Frame) -> Result<()> {
         }
         Frame::Watch { on } => {
             if !on {
-                st.watchers.remove(&remote);
+                detach_watcher(i, &mut st, remote);
+                drop(st);
+                i.emit(Event::Changed);
                 return Ok(());
             }
-            let v = st
-                .voice
-                .as_ref()
-                .filter(|v| v.streaming)
-                .context("not streaming")?;
-            let same_room = st
-                .presence
-                .get(&(v.space, remote))
-                .is_some_and(|p| p.channel == v.channel);
-            ensure!(same_room, "watcher not in our room");
-            ensure!(st.watchers.len() < 16, "too many watchers");
-            let conn = st.peers.get(&remote).context("peer")?.conn.clone();
-            let (tx, rx) = mpsc::channel(240);
-            st.watchers.insert(remote, Watcher { tx, skipping: true, base: None });
-            let relayed = path_info(&conn).0 == ConnKind::Relay;
-            tokio::spawn(gop_sender(conn, rx, i.clone()));
+            handle_watch_request(i, &mut st, remote, true)?;
             drop(st);
-            if relayed {
-                // relayed traffic shares one link to the relay server: start lower
-                i.emit(Event::StreamCongested);
-            }
-            i.emit(Event::StreamKeyframe);
+            i.emit(Event::Changed);
+        }
+        Frame::WatchDirect => {
+            handle_watch_request(i, &mut st, remote, false)?;
+            drop(st);
+            i.emit(Event::Changed);
         }
         Frame::Keyframe => {
-            if st.watchers.contains_key(&remote) {
+            if st.watchers.contains_key(&remote) || st.stream_tree.contains_key(&remote) {
                 drop(st);
                 i.emit(Event::StreamKeyframe);
+            }
+        }
+        Frame::StreamForward { sharer, children } => {
+            let Some(v) = st.voice.as_ref() else {
+                st.forward_out.remove(&sharer);
+                return Ok(());
+            };
+            if children.is_empty() || !st.watching.contains_key(&sharer) || !may_stream(&st, v.space, sharer, v.channel) {
+                st.forward_out.remove(&sharer);
+                return Ok(());
+            }
+            let valid: Vec<(Id, Connection)> = children
+                .into_iter()
+                .filter(|c| {
+                    *c != i.me
+                        && *c != sharer
+                        && st.presence.get(&(v.space, *c)).is_some_and(|p| p.channel == v.channel)
+                })
+                .filter_map(|c| st.peers.get(&c).map(|p| (c, p.conn.clone())))
+                .take(TREE_CHILD_PER_PARENT)
+                .collect();
+            let entry = st.forward_out.entry(sharer).or_default();
+            entry.retain(|id, _| valid.iter().any(|(vid, _)| vid == id));
+            let mut need_key = false;
+            for (child, conn) in valid {
+                if !entry.contains_key(&child) {
+                    let (tx, rx) = mpsc::channel(90);
+                    entry.insert(child, tx);
+                    tokio::spawn(gop_sender(conn, Some(sharer), rx, i.clone()));
+                    need_key = true;
+                }
+            }
+            if need_key {
+                send_to(&st, sharer, Frame::Keyframe);
+            }
+        }
+        Frame::StreamRoute { sharer, via } => {
+            if st.watching.contains_key(&sharer) {
+                match via {
+                    Some(parent) if st.peers.contains_key(&parent) => {
+                        st.stream_via.insert(sharer, parent);
+                    }
+                    Some(_) => {
+                        st.stream_via.remove(&sharer);
+                        send_to(&st, sharer, Frame::WatchDirect);
+                    }
+                    None => {
+                        st.stream_via.remove(&sharer);
+                    }
+                }
+                drop(st);
+                i.emit(Event::Changed);
             }
         }
     }
@@ -1352,7 +1517,10 @@ async fn datagram_loop(i: Arc<Inner>, conn: Connection, remote: Id) {
     while let Ok(dg) = conn.read_datagram().await {
         let tag = dg.first().copied();
         if !rate.allow(1.0)
-            || !matches!(tag, Some(wire::DG_VOICE | wire::DG_STREAM_AUDIO | wire::DG_LINK))
+            || !matches!(
+                tag,
+                Some(wire::DG_VOICE | wire::DG_STREAM_AUDIO | wire::DG_LINK | wire::DG_STREAM_AUDIO_FWD)
+            )
         {
             continue;
         }
@@ -1374,6 +1542,35 @@ async fn datagram_loop(i: Arc<Inner>, conn: Connection, remote: Id) {
                 && let Some(e) = &v.engine
             {
                 e.receive_stream(remote, &dg);
+                if let Some(children) = st.forward_out.get(&remote)
+                    && !children.is_empty()
+                {
+                    let mut fwd = Vec::with_capacity(1 + 32 + dg.len());
+                    fwd.push(wire::DG_STREAM_AUDIO_FWD);
+                    fwd.extend_from_slice(&remote.0);
+                    fwd.extend_from_slice(&dg);
+                    let fwd = bytes::Bytes::from(fwd);
+                    for child in children.keys() {
+                        if let Some(p) = st.peers.get(child) {
+                            let _ = p.conn.send_datagram(fwd.clone());
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if tag == Some(wire::DG_STREAM_AUDIO_FWD) {
+            if dg.len() >= 1 + 32 + 4 {
+                let mut raw = [0u8; 32];
+                raw.copy_from_slice(&dg[1..33]);
+                let sharer = Id(raw);
+                if st.watching.contains_key(&sharer)
+                    && st.stream_via.get(&sharer) == Some(&remote)
+                    && may_stream(&st, v.space, sharer, v.channel)
+                    && let Some(e) = &v.engine
+                {
+                    e.receive_stream(sharer, &dg[33..]);
+                }
             }
             continue;
         }
@@ -1417,8 +1614,14 @@ async fn uni_loop(i: Arc<Inner>, conn: Connection, remote: Id) {
         tokio::spawn(async move {
             let mut tag = [0u8; 1];
             if matches!(tokio::time::timeout(Duration::from_secs(5), r.read_exact(&mut tag)).await, Ok(Ok(_))) {
+                if let Some(p) = i.st.lock().peers.get_mut(&remote)
+                    && p.conn.stable_id() == conn.stable_id()
+                {
+                    p.last_rx = Instant::now();
+                }
                 match tag[0] {
-                    wire::UNI_STREAM => { let _ = read_gop(&i, &mut r, remote, &video_rate).await; }
+                    wire::UNI_STREAM => { let _ = read_gop(&i, &mut r, remote, false, &video_rate).await; }
+                    wire::UNI_STREAM_FWD => { let _ = read_gop(&i, &mut r, remote, true, &video_rate).await; }
                     crate::profile::TAG => {
                         let allowed = profile_rate.lock().allow(1.0);
                         if allowed && let Ok(_permit) = profile_reads.try_acquire() {
@@ -1440,23 +1643,173 @@ async fn uni_loop(i: Arc<Inner>, conn: Connection, remote: Id) {
     }
 }
 
-/// One GOP stream from a sharer we're watching. Supersede the old GOP once the new key arrives.
-/// Each GOP rechecks the stream permission, so revoking it ends the stream at the next key frame;
-/// going over the byte budget drops the rest of the GOP (a partial GOP can't be decoded anyway).
+const TREE_ROOT_DIRECT_FANOUT: usize = 2;
+const TREE_CHILD_PER_PARENT: usize = 2;
+
+fn send_forward_list(st: &St, me: Id, parent: Id) {
+    let children: Vec<Id> = st
+        .stream_tree
+        .iter()
+        .filter(|(_, p)| **p == parent)
+        .map(|(c, _)| *c)
+        .collect();
+    send_to(
+        st,
+        parent,
+        Frame::StreamForward {
+            sharer: me,
+            children,
+        },
+    );
+}
+
+fn handle_watch_request(i: &Arc<Inner>, st: &mut St, remote: Id, allow_tree: bool) -> Result<()> {
+    let v = st
+        .voice
+        .as_ref()
+        .filter(|v| v.streaming)
+        .context("not streaming")?;
+    let (space, channel) = (v.space, v.channel);
+    let same_room = st
+        .presence
+        .get(&(space, remote))
+        .is_some_and(|p| p.channel == channel);
+    ensure!(same_room, "watcher not in our room");
+    ensure!(
+        st.watchers.len() + st.stream_tree.len() < 16,
+        "too many watchers"
+    );
+
+    if allow_tree && st.settings.stream_tree && st.watchers.len() >= TREE_ROOT_DIRECT_FANOUT {
+        let mut best: Option<(u32, Id)> = None;
+        for &parent in st.watchers.keys() {
+            if parent == remote {
+                continue;
+            }
+            let Some(peer) = st.peers.get(&parent) else {
+                continue;
+            };
+            let (kind, rtt) = path_info(&peer.conn);
+            if kind != ConnKind::Direct {
+                continue;
+            }
+            if !st
+                .presence
+                .get(&(space, parent))
+                .is_some_and(|p| p.channel == channel)
+            {
+                continue;
+            }
+            let kids = st.stream_tree.values().filter(|&&p| p == parent).count();
+            if kids >= TREE_CHILD_PER_PARENT {
+                continue;
+            }
+            let score = rtt.unwrap_or(100) + (kids as u32) * 50;
+            if best.is_none_or(|(b, _)| score < b) {
+                best = Some((score, parent));
+            }
+        }
+        if let Some((_, parent)) = best {
+            st.watchers.remove(&remote);
+            if let Some(old_parent) = st.stream_tree.insert(remote, parent)
+                && old_parent != parent
+            {
+                send_forward_list(st, i.me, old_parent);
+            }
+            send_forward_list(st, i.me, parent);
+            send_to(
+                st,
+                remote,
+                Frame::StreamRoute {
+                    sharer: i.me,
+                    via: Some(parent),
+                },
+            );
+            i.emit(Event::StreamKeyframe);
+            return Ok(());
+        }
+    }
+
+    if let Some(old_parent) = st.stream_tree.remove(&remote) {
+        send_forward_list(st, i.me, old_parent);
+    }
+    let conn = st.peers.get(&remote).context("peer")?.conn.clone();
+    let (tx, rx) = mpsc::channel(90);
+    st.watchers.insert(
+        remote,
+        Watcher {
+            tx,
+            skipping: true,
+            base: None,
+        },
+    );
+    let relayed = path_info(&conn).0 == ConnKind::Relay;
+    tokio::spawn(gop_sender(conn, None, rx, i.clone()));
+    send_to(
+        st,
+        remote,
+        Frame::StreamRoute {
+            sharer: i.me,
+            via: None,
+        },
+    );
+    if relayed {
+        // relayed traffic shares one link to the relay server: start lower
+        i.emit(Event::StreamCongested);
+    }
+    i.emit(Event::StreamKeyframe);
+    Ok(())
+}
+
+fn detach_watcher(i: &Arc<Inner>, st: &mut St, remote: Id) {
+    st.watchers.remove(&remote);
+    if let Some(parent) = st.stream_tree.remove(&remote) {
+        send_forward_list(st, i.me, parent);
+    }
+    let orphans: Vec<Id> = st
+        .stream_tree
+        .iter()
+        .filter(|(_, p)| **p == remote)
+        .map(|(c, _)| *c)
+        .collect();
+    for child in orphans {
+        st.stream_tree.remove(&child);
+        if st.peers.contains_key(&child) {
+            let _ = handle_watch_request(i, st, child, false);
+        }
+    }
+}
+
+/// One GOP stream from a sharer we're watching (direct or forwarded via a Tier-1 peer).
+/// Supersedes the old GOP once the new key arrives and checks `may_stream` against the sharer.
 async fn read_gop(
     i: &Inner,
     r: &mut RecvStream,
     remote: Id,
+    is_fwd: bool,
     rate: &parking_lot::Mutex<Rate>,
 ) -> Result<()> {
+    let sharer = if is_fwd {
+        let mut raw = [0u8; 32];
+        tokio::time::timeout(Duration::from_secs(3), r.read_exact(&mut raw)).await??;
+        Id(raw)
+    } else {
+        remote
+    };
     let (sink, current) = {
         let st = i.st.lock();
         let v = st.voice.as_ref().context("not in voice")?;
         ensure!(
-            may_stream(&st, v.space, remote, v.channel),
+            may_stream(&st, v.space, sharer, v.channel),
             "sharer may not stream here"
         );
-        st.watching.get(&remote).cloned().context("not watching")?
+        if is_fwd {
+            ensure!(
+                st.stream_via.get(&sharer) == Some(&remote),
+                "unexpected stream forwarder"
+            );
+        }
+        st.watching.get(&sharer).cloned().context("not watching")?
     };
     let index = r.id().index();
     let packet = async |r: &mut RecvStream| -> Result<Option<Vec<u8>>> {
@@ -1474,6 +1827,7 @@ async fn read_gop(
         (None, first)
     };
     ensure!(key[0] == 1, "GOP has no key frame");
+    let config_arc = config.clone().map(Arc::new);
     {
         let mut current = current.lock();
         if current.is_some_and(|active| active >= index) {
@@ -1483,14 +1837,45 @@ async fn read_gop(
         if let Some(config) = config {
             sink(config);
         }
-        sink(key);
+        sink(key.clone());
     }
+    let forward = |pkt_bytes: Vec<u8>, cfg: Option<Arc<Vec<u8>>>| {
+        if is_fwd {
+            return;
+        }
+        let mut st = i.st.lock();
+        if let Some(c) = cfg.as_ref() {
+            st.forward_config.insert(sharer, c.clone());
+        }
+        let fwd_cfg = if pkt_bytes[0] == 1 {
+            cfg.or_else(|| st.forward_config.get(&sharer).cloned())
+        } else {
+            None
+        };
+        if let Some(children) = st.forward_out.get(&sharer)
+            && !children.is_empty()
+        {
+            let arc = Arc::new(pkt_bytes);
+            let now = Instant::now();
+            for tx in children.values() {
+                let _ = tx.try_send(WatchPacket {
+                    at: now,
+                    data: arc.clone(),
+                    config: fwd_cfg.clone(),
+                });
+            }
+        }
+    };
+    forward(key, config_arc);
     while let Some(pkt) = packet(r).await? {
-        let current = current.lock();
-        if *current != Some(index) {
-            break;
+        {
+            let current = current.lock();
+            if *current != Some(index) {
+                break;
+            }
         }
         ensure!(pkt[0] == 2, "unexpected packet in GOP");
+        forward(pkt.clone(), None);
         sink(pkt);
     }
     Ok(())
@@ -1508,9 +1893,10 @@ async fn read_stream_packet(r: &mut RecvStream) -> Result<Option<Vec<u8>>> {
     Ok(Some(packet))
 }
 
-/// Sharer side, one task per watcher: each key frame opens a fresh uni stream.
+/// Sharer or Tier-1 forwarder side, one task per watcher: each key frame opens a fresh uni stream.
 async fn gop_sender(
     conn: Connection,
+    forward_sharer: Option<Id>,
     mut rx: mpsc::Receiver<WatchPacket>,
     i: Arc<Inner>,
 ) {
@@ -1532,7 +1918,12 @@ async fn gop_sender(
                 // video yields to voice datagrams and control frames on a congested link
                 let _ = s.set_priority(-10);
                 let ok = async {
-                    s.write_all(&[wire::UNI_STREAM]).await?;
+                    if let Some(sharer) = forward_sharer {
+                        s.write_all(&[wire::UNI_STREAM_FWD]).await?;
+                        s.write_all(&sharer.0).await?;
+                    } else {
+                        s.write_all(&[wire::UNI_STREAM]).await?;
+                    }
                     if let Some(c) = &config {
                         put(&mut s, c).await?;
                     }
@@ -1545,12 +1936,22 @@ async fn gop_sender(
             }
             _ => {
                 // stale delta: this watcher is behind; abandon the GOP and wait for a key frame
-                if at.elapsed() > Duration::from_millis(600) {
+                let cutoff = if path_info(&conn).0 == ConnKind::Relay {
+                    Duration::from_millis(180)
+                } else {
+                    Duration::from_millis(350)
+                };
+                if at.elapsed() > cutoff {
                     if let Some(mut s) = cur.take() {
                         let _ = s.reset(0u32.into());
                     }
-                    i.emit(Event::StreamCongested);
-                    i.emit(Event::StreamKeyframe);
+                    if forward_sharer.is_none() {
+                        i.emit(Event::StreamCongested);
+                        i.emit(Event::StreamKeyframe);
+                    } else if let Some(sharer) = forward_sharer {
+                        let st = i.st.lock();
+                        send_to(&st, sharer, Frame::Keyframe);
+                    }
                     continue;
                 }
                 if let Some(s) = cur.as_mut()

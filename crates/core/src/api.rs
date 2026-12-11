@@ -148,6 +148,10 @@ pub struct MessageView {
     pub files: Vec<crate::msg::FileRef>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
@@ -163,6 +167,8 @@ pub struct Settings {
     pub mic_gain_db: f32,
     pub voice_quality: VoiceQuality,
     pub connection_mode: ConnectionMode,
+    #[serde(default = "default_true")]
+    pub stream_tree: bool,
     pub echo_cancellation: bool,
     pub push_to_talk: bool,
     pub ptt_key: String,
@@ -186,6 +192,7 @@ impl Default for Settings {
             mic_gain_db: 0.0,
             voice_quality: VoiceQuality::Clear,
             connection_mode: ConnectionMode::Auto,
+            stream_tree: true,
             echo_cancellation: true,
             push_to_talk: false,
             ptt_key: "KeyV".into(),
@@ -240,6 +247,10 @@ pub struct Snapshot {
     pub settings: Settings,
     pub voice: Option<MyVoice>,
     pub online: bool,
+    /// For each watched stream `sharer -> via (Some(forwarder) | None for direct)`.
+    pub stream_routes: std::collections::HashMap<Id, Option<Id>>,
+    /// While sharing: `(direct_root_watchers, tree_forwarded_watchers)`.
+    pub stream_tree_stats: Option<(u32, u32)>,
 }
 
 #[derive(Clone, Debug, Serialize)]

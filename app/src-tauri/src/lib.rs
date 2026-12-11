@@ -409,27 +409,73 @@ struct FirewallStatus {
     exe: String,
 }
 
+#[cfg(windows)]
+fn normalize_win_exe() -> String {
+    let raw = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+}
+
+#[cfg(windows)]
+fn ps_encoded_utf16le(script: &str) -> String {
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for u in script.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64[((triple >> 18) & 63) as usize] as char);
+        out.push(B64[((triple >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { B64[((triple >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { B64[(triple & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
 #[tauri::command(async)]
 fn firewall_status() -> FirewallStatus {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const NO_WIN: u32 = 0x0800_0000;
-        let exe = std::env::current_exe()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let out = std::process::Command::new("netsh")
-            .args(["advfirewall", "firewall", "show", "rule", "name=Halka P2P", "verbose"])
-            .creation_flags(NO_WIN)
-            .output();
-        let allowed = out
+        let exe = normalize_win_exe();
+        let exe_low = exe.to_lowercase();
+        let pf_low = std::env::var("ProgramFiles")
             .ok()
-            .filter(|o| o.status.success())
-            .map(|o| {
+            .map(|p| exe_low.replace(&p.to_lowercase(), "%programfiles%"));
+        let la_low = std::env::var("LOCALAPPDATA")
+            .ok()
+            .map(|p| exe_low.replace(&p.to_lowercase(), "%localappdata%"));
+
+        let matches_exe = |txt: &str| {
+            !exe_low.is_empty()
+                && (txt.contains(&exe_low)
+                    || pf_low.as_ref().is_some_and(|p| txt.contains(p))
+                    || la_low.as_ref().is_some_and(|p| txt.contains(p)))
+        };
+
+        let mut allowed = false;
+        for rule_name in ["Halka P2P", "halka.exe", "Halka"] {
+            let out = std::process::Command::new("netsh")
+                .args(["advfirewall", "firewall", "show", "rule", &format!("name={rule_name}"), "verbose"])
+                .creation_flags(NO_WIN)
+                .output();
+            if let Ok(o) = out
+                && o.status.success()
+            {
                 let txt = String::from_utf8_lossy(&o.stdout).to_lowercase();
-                !exe.is_empty() && txt.contains(&exe.to_lowercase())
-            })
-            .unwrap_or(false);
+                if matches_exe(&txt) && (txt.contains("allow") || txt.contains("izin")) {
+                    allowed = true;
+                    break;
+                }
+            }
+        }
         return FirewallStatus {
             supported: true,
             allowed,
@@ -452,27 +498,64 @@ fn fix_firewall() -> R<FirewallStatus> {
     {
         use std::os::windows::process::CommandExt;
         const NO_WIN: u32 = 0x0800_0000;
-        let exe = std::env::current_exe().map_err(|err| err.to_string())?;
-        let exe_s = exe.to_string_lossy().replace('\'', "''");
-        let cmd = format!(
-            "netsh advfirewall firewall delete rule name='Halka P2P' | Out-Null; \
-             netsh advfirewall firewall add rule name='Halka P2P' dir=in action=allow program='{exe_s}' protocol=UDP enable=yes profile=any; \
-             netsh advfirewall firewall add rule name='Halka P2P' dir=out action=allow program='{exe_s}' protocol=UDP enable=yes profile=any"
-        );
-        let status = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &format!("Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile -NonInteractive -Command \"{cmd}\"'"),
-            ])
-            .creation_flags(NO_WIN)
-            .status()
-            .map_err(|err| err.to_string())?;
-        if !status.success() {
-            return Err("Güvenlik duvarı izni onaylanmadı veya başarısız oldu".into());
+        let exe = normalize_win_exe();
+        if exe.is_empty() {
+            return Err("Uygulama dosya yolu alınamadı".into());
         }
-        return Ok(firewall_status());
+        let exe_ps = exe.replace('\'', "''");
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'\n\
+             $p = '{exe_ps}'\n\
+             netsh advfirewall firewall delete rule name=\"Halka P2P\" 2>$null | Out-Null\n\
+             netsh advfirewall firewall add rule name=\"Halka P2P\" dir=in action=allow program=\"$p\" protocol=UDP enable=yes profile=any | Out-Null\n\
+             if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n\
+             netsh advfirewall firewall add rule name=\"Halka P2P\" dir=out action=allow program=\"$p\" protocol=UDP enable=yes profile=any | Out-Null\n\
+             if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n\
+             netsh advfirewall firewall add rule name=\"Halka P2P\" dir=in action=allow program=\"$p\" protocol=TCP enable=yes profile=any | Out-Null\n\
+             netsh advfirewall firewall add rule name=\"Halka P2P\" dir=out action=allow program=\"$p\" protocol=TCP enable=yes profile=any | Out-Null\n\
+             exit 0"
+        );
+        let b64 = ps_encoded_utf16le(&script);
+
+        // First try without UAC in case the process already has administrator privileges.
+        let direct = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &b64])
+            .creation_flags(NO_WIN)
+            .output()
+            .map_err(|err| err.to_string())?;
+        if direct.status.success() {
+            let st = firewall_status();
+            if st.allowed {
+                return Ok(st);
+            }
+        }
+
+        // Request UAC elevation cleanly using alphanumeric-only argument array (no nested quoting).
+        let elevate = format!(
+            "$ErrorActionPreference = 'Stop'; \
+             $proc = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden \
+               -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand','{b64}'); \
+             exit $proc.ExitCode"
+        );
+        let elev_b64 = ps_encoded_utf16le(&elevate);
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &elev_b64])
+            .creation_flags(NO_WIN)
+            .output()
+            .map_err(|err| err.to_string())?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                "Güvenlik duvarı izni onaylanmadı veya yönetici izni reddedildi".into()
+            } else {
+                format!("Güvenlik duvarı izni başarısız: {stderr}")
+            });
+        }
+        let st = firewall_status();
+        if !st.allowed {
+            return Err("Güvenlik duvarı kuralı eklendi ancak doğrulanamadı (üçüncü parti güvenlik duvarı veya ilke engeli olabilir)".into());
+        }
+        return Ok(st);
     }
     #[cfg(not(windows))]
     {

@@ -668,3 +668,87 @@ async fn timed_messages_files_and_deletes_converge() {
         n.shutdown().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tree_stream_forwards_to_third_watcher() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b, c, d) = (
+        node(&dir, "a").await,
+        node(&dir, "b").await,
+        node(&dir, "c").await,
+        node(&dir, "d").await,
+    );
+    let s = a.create_space("Agac", false).unwrap();
+    for peer in [&b, &c, &d] {
+        let code = a.create_invite(s, None, None).unwrap();
+        peer.join_space(&code).await.unwrap();
+    }
+    let vc = voice_channel(&a, s);
+    for peer in [&a, &b, &c, &d] {
+        peer.voice_join(s, vc).unwrap();
+    }
+    until("all 4 in room", || {
+        [&a, &b, &c, &d].iter().all(|n| {
+            n.snapshot().spaces[0]
+                .channels
+                .iter()
+                .any(|ch| ch.id == vc && ch.voice.len() == 4)
+        })
+    })
+    .await;
+    // Wait until peers report direct links so tree parent selection has direct Tier-1 watchers.
+    until("direct links up", || {
+        a.snapshot().spaces[0]
+            .members
+            .iter()
+            .filter(|m| m.id != a.id() && m.conn == halka_core::api::ConnKind::Direct)
+            .count()
+            >= 2
+    })
+    .await;
+
+    a.stream_start().unwrap();
+    until("watchers see stream", || {
+        [&b, &c, &d].iter().all(|n| {
+            n.snapshot().spaces[0]
+                .channels
+                .iter()
+                .any(|ch| ch.id == vc && ch.streams == vec![a.id()])
+        })
+    })
+    .await;
+
+    let got_d = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<Vec<u8>>::new()));
+    let gd = got_d.clone();
+    b.watch(a.id(), std::sync::Arc::new(|_| {})).unwrap();
+    c.watch(a.id(), std::sync::Arc::new(|_| {})).unwrap();
+    until("first two watchers attached", || {
+        a.snapshot().stream_tree_stats == Some((2, 0))
+    })
+    .await;
+
+    d.watch(a.id(), std::sync::Arc::new(move |p| gd.lock().push(p)))
+        .unwrap();
+    until("third watcher routed via tree", || {
+        a.snapshot().stream_tree_stats == Some((2, 1))
+            && d.snapshot()
+                .stream_routes
+                .get(&a.id())
+                .is_some_and(|via| via.is_some())
+    })
+    .await;
+
+    a.stream_packet(pkt(0, 0, br#"{"codec":"vp8","width":2,"height":2}"#))
+        .unwrap();
+    a.stream_packet(pkt(1, 1, b"key")).unwrap();
+    a.stream_packet(pkt(2, 2, b"delta1")).unwrap();
+    until("d receives forwarded key + delta", || {
+        let g = got_d.lock();
+        g.iter().any(|p| p[0] == 1) && g.iter().any(|p| p[0] == 2)
+    })
+    .await;
+
+    for n in [a, b, c, d] {
+        n.shutdown().await;
+    }
+}

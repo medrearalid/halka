@@ -66,15 +66,21 @@ impl CaptureState {
 
 #[tauri::command]
 pub async fn capture_sources() -> super::R<Vec<Source>> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let _runtime = Runtime::winrt().map_err(super::e)?;
-        if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
-            return Err("Bu Windows sürümünde ekran yakalama desteklenmiyor.".into());
-        }
-        sources::list().map_err(super::e)
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("halka-capture-sources".into())
+        .spawn(move || {
+            let res = (|| -> super::R<Vec<Source>> {
+                let _runtime = Runtime::winrt().map_err(super::e)?;
+                if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
+                    return Err("Bu Windows sürümünde ekran yakalama desteklenmiyor.".into());
+                }
+                sources::list().map_err(super::e)
+            })();
+            let _ = tx.send(res);
+        })
+        .map_err(|e| e.to_string())?;
+    rx.await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -157,10 +163,23 @@ fn spawn_capture(
             slot.cancelled.remove(index);
             return Err("Ekran paylaşımı iptal edildi.".into());
         }
-        if slot.session.is_some() {
+        if let Some(old) = slot.session.as_ref() {
+            old.cancelled.store(true, Relaxed);
+        }
+    }
+    // Wait briefly if a previous capture session is still tearing down its D3D/MFT resources.
+    let wait_start = Instant::now();
+    loop {
+        let mut slot = state.0.lock().unwrap();
+        if slot.session.is_none() {
+            slot.session = Some(session.clone());
+            break;
+        }
+        drop(slot);
+        if wait_start.elapsed() >= Duration::from_millis(1500) {
             return Err("Önceki ekran paylaşımı kapanıyor. Biraz sonra tekrar dene.".into());
         }
-        slot.session = Some(session.clone());
+        std::thread::sleep(Duration::from_millis(25));
     }
     if quick {
         let _ = app.emit(
@@ -169,7 +188,10 @@ fn spawn_capture(
         );
     }
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    tauri::async_runtime::spawn_blocking(move || {
+    let state_err = state.clone();
+    std::thread::Builder::new()
+        .name("halka-capture".into())
+        .spawn(move || {
         let mut ready = Some(ready_tx);
         let mut live = false;
         let mut feedback = Feedback {
@@ -204,7 +226,11 @@ fn spawn_capture(
                 serde_json::json!({ "id": session.id, "error": error }),
             );
         }
-    });
+    })
+    .map_err(|e| {
+        state_err.0.lock().unwrap().session = None;
+        e.to_string()
+    })?;
     Ok(ready_rx)
 }
 
@@ -245,18 +271,29 @@ pub fn capture_preview(
     }
 }
 
-struct Runtime(bool);
+struct Runtime {
+    ro_owned: bool,
+    mf_owned: bool,
+}
 
 impl Runtime {
     fn winrt() -> Result<Self> {
-        unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
-        Ok(Self(false))
+        const RPC_E_CHANGED_MODE: windows::core::HRESULT = windows::core::HRESULT(0x80010106u32 as i32);
+        let ro_owned = match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
+            Ok(()) => true,
+            Err(e) if e.code() == RPC_E_CHANGED_MODE => false,
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Self {
+            ro_owned,
+            mf_owned: false,
+        })
     }
 
     fn media() -> Result<Self> {
         let mut runtime = Self::winrt()?;
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE)? };
-        runtime.0 = true;
+        runtime.mf_owned = true;
         Ok(runtime)
     }
 }
@@ -264,10 +301,12 @@ impl Runtime {
 impl Drop for Runtime {
     fn drop(&mut self) {
         unsafe {
-            if self.0 {
+            if self.mf_owned {
                 let _ = MFShutdown();
             }
-            RoUninitialize();
+            if self.ro_owned {
+                RoUninitialize();
+            }
         }
     }
 }
@@ -334,6 +373,10 @@ fn run(
         Ok(())
     }))?;
     let mut size = item.Size()?;
+    ensure!(
+        size.Width >= 2 && size.Height >= 2,
+        "Seçilen pencere simge durumunda veya görünmez. Pencereyi açıp tekrar dene."
+    );
     let mut modes = Mode::candidates(size, refresh, preset)?;
     let format = DirectXPixelFormat::B8G8R8A8UIntNormalized;
     let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&capture_device, format, 2, size)?;

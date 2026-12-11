@@ -32,7 +32,7 @@ import {
 import { useApp } from "@/state/store";
 import { spaceDisplayName } from "@/lib/space";
 import { playStatusSound } from "@/lib/statusSounds";
-import { enableDirectConnection, setConnectionMode } from "@/lib/relay";
+import { enableDirectConnection, fixFirewallAndReconnect, setConnectionMode } from "@/lib/relay";
 import { joinVoice } from "@/lib/actions";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -84,6 +84,7 @@ function NetworkCapsule() {
   const [diag, setDiag] = useState<NetworkDiagnostics | null>(null);
   const [fw, setFw] = useState<FirewallStatus | null>(null);
   const [busy, setBusy] = useState(false);
+  const [statusMsg, setStatusMsg] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
 
   const load = () => {
     call("network_diagnostics").then(setDiag).catch(() => {});
@@ -139,8 +140,23 @@ function NetworkCapsule() {
               disabled={busy}
               onClick={() => {
                 setBusy(true);
+                setStatusMsg(null);
                 void setConnectionMode(m, false)
-                  .catch((e) => useApp.getState().toast("error", errText(e)))
+                  .then((res) => {
+                    if (res) {
+                      setDiag(res);
+                      if (m === "direct_only" && res.direct_peers > 0) {
+                        setStatusMsg({ kind: "ok", text: `Doğrudan bağlantı kuruldu (${res.direct_peers} eş).` });
+                      }
+                    }
+                    load();
+                  })
+                  .catch((e) => {
+                    const text = errText(e);
+                    setStatusMsg({ kind: "err", text });
+                    useApp.getState().toast("error", text);
+                    load();
+                  })
                   .finally(() => setBusy(false));
               }}
               className={cn(
@@ -176,12 +192,23 @@ function NetworkCapsule() {
               disabled={busy}
               onClick={() => {
                 setBusy(true);
-                void call("fix_firewall")
-                  .then((r) => {
-                    setFw(r);
-                    useApp.getState().toast("info", "Güvenlik duvarı izni eklendi");
+                setStatusMsg(null);
+                void fixFirewallAndReconnect()
+                  .then((res) => {
+                    if (res) setDiag(res);
+                    load();
+                    const text = res && res.direct_peers > 0
+                      ? `Güvenlik duvarı izni eklendi · ${res.direct_peers} doğrudan eş.`
+                      : "Güvenlik duvarı izni eklendi ve doğrudan bağlantı yoklandı.";
+                    setStatusMsg({ kind: "ok", text });
+                    useApp.getState().toast("info", text);
                   })
-                  .catch((e) => useApp.getState().toast("error", errText(e)))
+                  .catch((e) => {
+                    const text = errText(e);
+                    setStatusMsg({ kind: "err", text });
+                    useApp.getState().toast("error", text);
+                    load();
+                  })
                   .finally(() => setBusy(false));
               }}
             >
@@ -195,18 +222,38 @@ function NetworkCapsule() {
             disabled={busy}
             onClick={() => {
               setBusy(true);
+              setStatusMsg(null);
               void enableDirectConnection()
                 .then((res) => {
-                  if (res) setDiag(res);
+                  if (res) {
+                    setDiag(res);
+                    setStatusMsg({
+                      kind: "ok",
+                      text:
+                        res.direct_peers > 0
+                          ? `Doğrudan bağlantı aktif (${res.direct_peers} doğrudan, ${res.relay_peers} relay).`
+                          : "Doğrudan UDP yolu yeniden yoklandı.",
+                    });
+                  }
                   load();
                 })
-                .catch((e) => useApp.getState().toast("error", errText(e)))
+                .catch((e) => {
+                  const text = errText(e);
+                  setStatusMsg({ kind: "err", text });
+                  useApp.getState().toast("error", text);
+                  load();
+                })
                 .finally(() => setBusy(false));
             }}
           >
             <Wifi className="size-3.5" /> {active ? "Doğrudana Geç" : "Yeniden Dene"}
           </Button>
         </div>
+        {statusMsg && (
+          <p className={cn("text-[11px] leading-snug", statusMsg.kind === "err" ? "text-danger" : "text-live")}>
+            {statusMsg.text}
+          </p>
+        )}
       </PopoverContent>
     </Popover>
   );
