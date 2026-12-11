@@ -2,6 +2,13 @@
 
 Her sürüm `## <sürüm>` başlığıyla başlar. Maddeler kullanıcıya dönük ve Türkçedir; uygulamadaki "Neler değişti" kartı ve GitHub sürüm sayfası bu dosyadan beslenir.
 
+## 0.1.13
+
+- Karşılama ekranında profil kartı ve tam profil düzenleyici eklendi. Profilin, orb rengin, biyografin ve fotoğrafın tüm halkalarda ve arkadaşlarında güncel kalıyor.
+- Sunucusuz arkadaş ekleme, çıkarma ve engelleme sistemi eklendi. `halka-kisi:...` koduyla doğrudan istek gönderip kabul edebilirsin. Engellenenlerin sesi, yayını ve mesajları susturulup gizleniyor.
+- Özel sohbetler arkadaşlarınla birleşti. Arkadaşlarından ya da ortak üyelerden tek tıkla özel sohbet açıp kişi ekleyebilir, kurucu olsan bile sohbetten ayrılabilirsin.
+- Halka, kanal, üye, arkadaş ve mesajlara duruma özel sağ tık menüleri eklendi. Bir kanaldan ya da sohbetten ayrıldığında yerel mesaj ve ek dosyaları cihazından temizleniyor.
+
 ## 0.1.12
 
 - Ekran yakalamadaki Windows COM çakışması ve hızlı yeniden başlatma sorunları giderildi.
