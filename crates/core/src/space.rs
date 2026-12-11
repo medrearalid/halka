@@ -62,6 +62,7 @@ pub struct State {
     pub invites: BTreeMap<Id, Invite>,
     pub bans: BTreeSet<Id>,
     pub relay_required: bool,
+    pub is_dm: bool,
     pub deleted: bool,
     /// Ex-members' last known names (so history still shows who wrote what).
     pub former: BTreeMap<Id, String>,
@@ -82,6 +83,7 @@ impl State {
             invites: BTreeMap::new(),
             bans: BTreeSet::new(),
             relay_required: false,
+            is_dm: false,
             deleted: false,
             former: BTreeMap::new(),
         };
@@ -227,6 +229,10 @@ impl State {
                 self.deleted = true;
                 self.members.clear();
                 self.invites.clear();
+            }
+            OpBody::MarkDm => {
+                ensure!(*a == self.owner, "bunu yalnızca kurucu yapabilir");
+                self.is_dm = true;
             }
             OpBody::CreateChannel {
                 name,

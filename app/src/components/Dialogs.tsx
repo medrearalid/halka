@@ -46,7 +46,7 @@ export function Dialogs() {
           ) : dialog.kind === "space-settings" ? (
             <SpaceSettings initialTab={dialog.tab} />
           ) : kind === "app-settings" ? (
-            <AppSettings />
+            <AppSettings initialTab={dialog.tab} />
           ) : kind === "create-space" ? (
             <Small title="Yeni halka" desc="Bir isim ver; kanalları ve rolleri sonra ayarlarsın.">
               <CreateSpaceForm autoFocus onDone={close} />

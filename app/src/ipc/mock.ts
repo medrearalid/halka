@@ -49,6 +49,7 @@ interface MSpace {
   name: string;
   owner: Id;
   relay_required?: boolean;
+  is_dm?: boolean;
   channels: ChannelView[];
   roles: RoleView[];
   members: MemberView[];
@@ -82,7 +83,9 @@ export function createMockBackend(): Backend {
   const mkMember = (id: Id, roles: Id[], owner: Id): MemberView => {
     const p = people.find((x) => x.id === id)!;
     const code = id === me.id ? me.code : id.slice(0, 12).toUpperCase().match(/.{4}/g)!.join("-");
-    return { id, name: p.name, code, roles, is_owner: id === owner, online: p.online, conn: p.conn, rtt_ms: p.rtt, link: p.link ?? null, voice: null };
+    const relay_reason: MemberView["relay_reason"] =
+      p.conn !== "relay" ? null : p.link?.hidden_ip ? "peer_relay_mode" : "firewall_or_nat";
+    return { id, name: p.name, code, roles, is_owner: id === owner, online: p.online, conn: p.conn, rtt_ms: p.rtt, relay_reason, link: p.link ?? null, voice: null };
   };
   const ch = (name: string, kind: ChannelView["kind"], extra: Partial<ChannelView> = {}): ChannelView => ({
     id: hexId(`ch-${name}-${kind}-${Math.random()}`),
@@ -160,13 +163,31 @@ export function createMockBackend(): Backend {
   };
   s2.members = [mkMember(me.id, [r2.member.id], P.mert), mkMember(P.mert, [], P.mert), mkMember(P.kaan, [r2.member.id], P.mert), mkMember(P.burak, [], P.mert)];
 
-  const spaces: MSpace[] = fresh ? [] : [s1, s2];
+  const sDm: MSpace = {
+    id: hexId("dm-deniz"),
+    name: "Deniz",
+    owner: me.id,
+    is_dm: true,
+    channels: [ch("sohbet", "text", { unread: 1 }), ch("Sesli Arama", "voice")],
+    roles: [],
+    members: [mkMember(me.id, [], me.id), mkMember(P.deniz, [], me.id)],
+    bans: [],
+    invites: [],
+  };
+
+  const spaces: MSpace[] = fresh ? [] : [s1, s2, sDm];
   const activeRelayOnly = localStorage.getItem("halka.mock.relayOnly") === "true";
+  let firewallAllowed = localStorage.getItem("halka.mock.fwAllowed") === "true";
   let settings: Settings = {
     relay_only: activeRelayOnly,
     relay_auto: false,
     relays: [],
     noise_suppression: true,
+    ns_level: 1,
+    auto_gain_control: true,
+    mic_gain_db: 0,
+    voice_quality: "clear",
+    connection_mode: activeRelayOnly ? "relay_only" : "auto",
     echo_cancellation: true,
     push_to_talk: false,
     ptt_key: "KeyV",
@@ -240,6 +261,7 @@ export function createMockBackend(): Backend {
     spaces: spaces.map((sp) => ({
       ...structuredClone(sp),
       relay_required: !!sp.relay_required,
+      is_dm: !!sp.is_dm,
       max_file: (sp.relay_required ? 50 : 500) * 1024 * 1024,
       auto_image: (sp.relay_required ? 8 : 25) * 1024 * 1024,
       my_perms: permsOf(sp),
@@ -441,6 +463,17 @@ export function createMockBackend(): Backend {
       const s: MSpace = {
         id: newId(), name: String(name).trim() || "Yeni halka", owner: me.id, relay_required: !!relayRequired,
         channels: [ch("genel", "text"), ch("Salon", "voice")], roles: [], members: [mkMember(me.id, [], me.id)], bans: [], invites: [],
+      };
+      s.members[0].is_owner = true;
+      spaces.push(s);
+      messages.set(s.channels[0].id, []);
+      changed();
+      return s.id;
+    },
+    create_dm: ({ name, relayRequired }) => {
+      const s: MSpace = {
+        id: newId(), name: String(name).trim() || "Özel Sohbet", owner: me.id, relay_required: !!relayRequired, is_dm: true,
+        channels: [ch("sohbet", "text"), ch("Sesli Arama", "voice")], roles: [], members: [mkMember(me.id, [], me.id)], bans: [], invites: [],
       };
       s.members[0].is_owner = true;
       spaces.push(s);
@@ -711,6 +744,48 @@ export function createMockBackend(): Backend {
     set_ptt: ({ down }) => void (pttDown = down),
     set_peer_volume: () => {},
     mic_test: () => undefined,
+    audio_stats: () => ({
+      quality: settings.voice_quality,
+      bitrate_bps: settings.voice_quality === "studio" ? 112_000 : settings.voice_quality === "balanced" ? 48_000 : 72_000,
+      ns_level: settings.noise_suppression ? settings.ns_level : 0,
+      agc: settings.auto_gain_control,
+      mic_gain_db: settings.mic_gain_db,
+      input_rate: 48_000,
+      output_rate: 48_000,
+      jitter_ms: 20,
+    }),
+    network_diagnostics: () => ({
+      connection_mode: settings.connection_mode,
+      active_relay_only: activeRelayOnly,
+      nat_mapping_varies: false,
+      udp_v4: true,
+      udp_v6: false,
+      captive_portal: false,
+      preferred_relay: "https://euw1-1.relay.iroh.network/",
+      direct_peers: firewallAllowed ? 4 : 3,
+      relay_peers: firewallAllowed ? 1 : 2,
+    }),
+    force_direct_reconnect: async () => {
+      await delay(350);
+      return {
+        connection_mode: settings.connection_mode,
+        active_relay_only: activeRelayOnly,
+        nat_mapping_varies: false,
+        udp_v4: true,
+        udp_v6: false,
+        captive_portal: false,
+        preferred_relay: "https://euw1-1.relay.iroh.network/",
+        direct_peers: 4,
+        relay_peers: 1,
+      };
+    },
+    firewall_status: () => ({ supported: true, allowed: firewallAllowed, exe: "C:\\Program Files\\Halka\\halka.exe" }),
+    fix_firewall: async () => {
+      await delay(300);
+      firewallAllowed = true;
+      localStorage.setItem("halka.mock.fwAllowed", "true");
+      return { supported: true, allowed: true, exe: "C:\\Program Files\\Halka\\halka.exe" };
+    },
     audio_devices: () => structuredClone(devices),
     set_audio_devices: ({ input, output }) => void (devices = { ...devices, input, output }),
     get_settings: () => ({ ...settings }),

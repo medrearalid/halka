@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { call, errText, on, type Id, type MessageView, type Snapshot } from "@/ipc";
-import { peerCue, playStatusSound, statusCue, stopStatusSound } from "@/lib/statusSounds";
+import { linkUpgradeCue, peerCue, playStatusSound, statusCue, stopStatusSound } from "@/lib/statusSounds";
 
 export interface ChannelMsgs {
   items: MessageView[];
@@ -73,6 +73,14 @@ export const emptyMsgs: ChannelMsgs = { items: [], hasMore: true, loading: false
 let toastSeq = 0;
 
 function mergeMessages(a: MessageView[], b: MessageView[]): MessageView[] {
+  if (b.length === 0) return a;
+  if (b.length === 1 && a.length > 0) {
+    const last = a[a.length - 1];
+    const m = b[0];
+    if (m.ts > last.ts || (m.ts === last.ts && m.id > last.id)) {
+      return [...a, m];
+    }
+  }
   const map = new Map(a.map((m) => [m.id, m]));
   for (const m of b) map.set(m.id, m);
   return [...map.values()].sort((x, y) => x.ts - y.ts || (x.id < y.id ? -1 : 1));
@@ -165,27 +173,34 @@ export const useApp = create<AppState>()((set, get) => ({
 /** A just-created space/channel may be selected before a snapshot contains it. */
 let pending: { space: Id; channel: Id | null; until: number } | null = null;
 
-/** Keep the selection valid against the latest snapshot. */
-function reconcile() {
-  const s = useApp.getState();
-  const snap = s.snap;
-  if (!snap) return;
-  if (s.welcome) return;
+/** Compute reconciled selection against the latest snapshot without extra renders. */
+function reconciledSelection(s: AppState, snap: Snapshot): Partial<AppState> {
+  if (s.welcome) return {};
   if (pending) {
     const sp = snap.spaces.find((x) => x.id === pending!.space);
     const arrived = sp && (!pending.channel || sp.channels.some((c) => c.id === pending!.channel));
-    if (!arrived && Date.now() < pending.until) return;
+    if (!arrived && Date.now() < pending.until) return {};
     pending = null;
   }
   const space = snap.spaces.find((x) => x.id === s.space) ?? snap.spaces[0];
   if (!space) {
-    useApp.setState({ space: null, channel: null, welcome: true });
-    return;
+    return { space: null, channel: null, welcome: true };
   }
   let ch = space.channels.find((c) => c.id === s.channel);
   if (!ch) ch = space.channels.find((c) => c.id === s.lastChannel[space.id]);
   if (!ch) ch = space.channels.find((c) => c.kind === "text") ?? space.channels[0];
-  if (space.id !== s.space || (ch?.id ?? null) !== s.channel) useApp.setState({ space: space.id, channel: ch?.id ?? null });
+  const nextCh = ch?.id ?? null;
+  if (space.id !== s.space || nextCh !== s.channel) {
+    return { space: space.id, channel: nextCh };
+  }
+  return {};
+}
+
+function reconcile() {
+  const s = useApp.getState();
+  if (!s.snap) return;
+  const patch = reconciledSelection(s, s.snap);
+  if (Object.keys(patch).length > 0) useApp.setState(patch);
 }
 
 useApp.subscribe((s, p) => {
@@ -219,13 +234,16 @@ function markReadSoon(space: Id, channel: Id) {
 
 function applySnapshot(snap: Snapshot) {
   const previous = useApp.getState();
-  const cue = previous.statusSounds && !previous.welcome ? statusCue(previous.snap, snap) ?? peerCue(previous.snap, snap) : undefined;
+  const cue =
+    previous.statusSounds && !previous.welcome
+      ? statusCue(previous.snap, snap) ?? peerCue(previous.snap, snap) ?? linkUpgradeCue(previous.snap, snap)
+      : undefined;
   const voice = snap.voice;
   const watching = previous.watchFullscreen;
   const stillWatching = watching && voice && snap.spaces.find((space) => space.id === voice.space)
     ?.channels.find((channel) => channel.id === voice.channel)?.streams.includes(watching);
-  useApp.setState({ snap, watchFullscreen: stillWatching ? watching : null });
-  reconcile();
+  const selPatch = reconciledSelection(previous, snap);
+  useApp.setState({ snap, watchFullscreen: stillWatching ? watching : null, ...selPatch });
   if (cue) void playStatusSound(cue);
 }
 
@@ -237,21 +255,37 @@ export async function boot() {
     if (cur?.loaded) {
       useApp.setState({ msgs: { ...s.msgs, [m.channel]: { ...cur, items: mergeMessages(cur.items, [m]) } } });
     }
-    if (m.channel === visibleChat(s)?.id && document.hasFocus()) markReadSoon(m.space, m.channel);
+    const viewing = !s.welcome && m.channel === visibleChat(s)?.id && document.hasFocus();
+    if (viewing) {
+      markReadSoon(m.space, m.channel);
+    } else if (s.statusSounds && m.author !== s.snap?.me.id && Date.now() - m.ts < 15_000) {
+      const isDm = s.snap?.spaces.find((sp) => sp.id === m.space)?.is_dm;
+      void playStatusSound(isDm ? "dmMessage" : "message");
+    }
   });
   on("removed", (gone) => {
     const s = useApp.getState();
+    let changed = false;
     const msgs = { ...s.msgs };
     for (const g of gone) {
       const cur = msgs[g.channel];
-      if (cur) msgs[g.channel] = { ...cur, items: cur.items.filter((m) => m.id !== g.id) };
+      if (!cur) continue;
+      const next = cur.items.filter((m) => m.id !== g.id);
+      if (next.length !== cur.items.length) {
+        msgs[g.channel] = { ...cur, items: next };
+        changed = true;
+      }
     }
-    useApp.setState({ msgs });
+    if (changed) useApp.setState({ msgs });
   });
   on("file_progress", (p) =>
     useApp.setState((s) => ({ fileProgress: { ...s.fileProgress, [p.hash]: { have: p.have, size: p.size } } })),
   );
-  on("notice", (n) => useApp.getState().toast(n.kind, n.text));
+  on("notice", (n) => {
+    const s = useApp.getState();
+    s.toast(n.kind, n.text);
+    if (n.kind === "error" && s.statusSounds) void playStatusSound("error");
+  });
   window.addEventListener("focus", () => {
     const s = useApp.getState();
     const ch = visibleChat(s);

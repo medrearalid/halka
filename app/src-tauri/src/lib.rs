@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use halka_core::{Node, PhotoEdit};
-use halka_core::api::{AudioDevices, Event, MessageView, Settings, Snapshot};
+use halka_core::api::{AudioDevices, AudioStats, Event, MessageView, NetworkDiagnostics, Settings, Snapshot};
 use halka_core::id::Id;
 use halka_core::op::{ChannelKind, OpBody};
 use halka_core::perm::Perms;
@@ -62,6 +62,11 @@ fn require_relay(n: State<Node>, space: Id) -> R<()> {
 #[tauri::command(async)]
 fn create_space(n: State<Node>, name: String, relay_required: bool) -> R<Id> {
     n.create_space(&name, relay_required).map_err(e)
+}
+
+#[tauri::command(async)]
+fn create_dm(n: State<Node>, name: String, relay_required: bool) -> R<Id> {
+    n.create_dm(&name, relay_required).map_err(e)
 }
 
 #[tauri::command]
@@ -378,8 +383,101 @@ fn set_peer_volume(n: State<Node>, member: Id, volume: f32) {
 }
 
 #[tauri::command(async)]
-fn mic_test(n: State<Node>, on: bool) -> R<()> {
-    n.mic_test(on).map_err(e)
+fn mic_test(n: State<Node>, on: bool, loopback: Option<bool>) -> R<()> {
+    n.mic_test_with(on, loopback.unwrap_or(false)).map_err(e)
+}
+
+#[tauri::command(async)]
+fn audio_stats(n: State<Node>) -> Option<AudioStats> {
+    n.audio_stats()
+}
+
+#[tauri::command(async)]
+fn network_diagnostics(n: State<Node>) -> NetworkDiagnostics {
+    n.network_diagnostics()
+}
+
+#[tauri::command]
+async fn force_direct_reconnect(n: State<'_, Node>) -> R<NetworkDiagnostics> {
+    Ok(n.inner().force_direct_reconnect().await)
+}
+
+#[derive(serde::Serialize)]
+struct FirewallStatus {
+    supported: bool,
+    allowed: bool,
+    exe: String,
+}
+
+#[tauri::command(async)]
+fn firewall_status() -> FirewallStatus {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const NO_WIN: u32 = 0x0800_0000;
+        let exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let out = std::process::Command::new("netsh")
+            .args(["advfirewall", "firewall", "show", "rule", "name=Halka P2P", "verbose"])
+            .creation_flags(NO_WIN)
+            .output();
+        let allowed = out
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                let txt = String::from_utf8_lossy(&o.stdout).to_lowercase();
+                !exe.is_empty() && txt.contains(&exe.to_lowercase())
+            })
+            .unwrap_or(false);
+        return FirewallStatus {
+            supported: true,
+            allowed,
+            exe,
+        };
+    }
+    #[cfg(not(windows))]
+    {
+        FirewallStatus {
+            supported: false,
+            allowed: true,
+            exe: String::new(),
+        }
+    }
+}
+
+#[tauri::command(async)]
+fn fix_firewall() -> R<FirewallStatus> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const NO_WIN: u32 = 0x0800_0000;
+        let exe = std::env::current_exe().map_err(|err| err.to_string())?;
+        let exe_s = exe.to_string_lossy().replace('\'', "''");
+        let cmd = format!(
+            "netsh advfirewall firewall delete rule name='Halka P2P' | Out-Null; \
+             netsh advfirewall firewall add rule name='Halka P2P' dir=in action=allow program='{exe_s}' protocol=UDP enable=yes profile=any; \
+             netsh advfirewall firewall add rule name='Halka P2P' dir=out action=allow program='{exe_s}' protocol=UDP enable=yes profile=any"
+        );
+        let status = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!("Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile -NonInteractive -Command \"{cmd}\"'"),
+            ])
+            .creation_flags(NO_WIN)
+            .status()
+            .map_err(|err| err.to_string())?;
+        if !status.success() {
+            return Err("Güvenlik duvarı izni onaylanmadı veya başarısız oldu".into());
+        }
+        return Ok(firewall_status());
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(firewall_status())
+    }
 }
 
 #[tauri::command(async)]
@@ -738,6 +836,7 @@ pub fn run() {
             update_profile,
             profile_photo,
             create_space,
+            create_dm,
             join_space,
             leave_space,
             rename_space,
@@ -775,6 +874,11 @@ pub fn run() {
             set_ptt,
             set_peer_volume,
             mic_test,
+            audio_stats,
+            network_diagnostics,
+            force_direct_reconnect,
+            firewall_status,
+            fix_firewall,
             audio_devices,
             set_audio_devices,
             get_settings,

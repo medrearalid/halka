@@ -8,7 +8,7 @@ use std::sync::{Arc, Weak};
 use anyhow::{Context, Result, bail, ensure};
 use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::{Connection, presets};
-use iroh::{Endpoint, RelayMode};
+use iroh::{Endpoint, RelayMode, Watcher as _};
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::{mpsc, oneshot};
 
@@ -37,6 +37,10 @@ pub(crate) struct Peer {
     pub dialer: Id,
     /// The remote's own latest link report and when it arrived.
     pub link: Option<(wire::Link, std::time::Instant)>,
+    /// Last time any frame or datagram arrived from this peer.
+    pub last_rx: std::time::Instant,
+    /// When this connection was established (used to distinguish initial probing from settled relay).
+    pub connected_at: std::time::Instant,
 }
 
 pub(crate) struct MyVoice {
@@ -174,7 +178,12 @@ impl Node {
         if auto_relay_expired(&settings, &spaces) {
             settings.relay_only = false;
             settings.relay_auto = false;
+            settings.connection_mode = api::ConnectionMode::Auto;
             store.set_meta("settings", &serde_json::to_vec(&settings)?)?;
+        } else if settings.relay_only && settings.connection_mode == api::ConnectionMode::Auto {
+            settings.connection_mode = api::ConnectionMode::RelayOnly;
+        } else if settings.connection_mode == api::ConnectionMode::RelayOnly {
+            settings.relay_only = true;
         }
 
         let lookup = MemoryLookup::new();
@@ -303,6 +312,15 @@ impl Node {
     // ------------------------------------------------------------------ spaces
 
     pub fn create_space(&self, name: &str, relay_required: bool) -> Result<Id> {
+        self.create_space_inner(name, relay_required, false)
+    }
+
+    pub fn create_dm(&self, name: &str, relay_required: bool) -> Result<Id> {
+        let label = if name.trim().is_empty() { "Özel Sohbet" } else { name.trim() };
+        self.create_space_inner(label, relay_required, true)
+    }
+
+    fn create_space_inner(&self, name: &str, relay_required: bool, is_dm: bool) -> Result<Id> {
         let i = &self.0;
         let name = name.trim();
         let g = create_genesis(&i.key, name)?;
@@ -315,20 +333,26 @@ impl Node {
         } else {
             my_name
         };
+        let (text_name, voice_name) = if is_dm {
+            ("sohbet", "Sesli Arama")
+        } else {
+            ("genel", "Sohbet")
+        };
         for body in [
             OpBody::SetName { name: my_name },
             OpBody::CreateChannel {
-                name: "genel".into(),
+                name: text_name.into(),
                 kind: ChannelKind::Text,
                 private_roles: None,
             },
             OpBody::CreateChannel {
-                name: "Sohbet".into(),
+                name: voice_name.into(),
                 kind: ChannelKind::Voice,
                 private_roles: None,
             },
         ]
         .into_iter()
+        .chain(is_dm.then_some(OpBody::MarkDm))
         .chain(relay_required.then_some(OpBody::RequireRelay))
         {
             ops.push(log.author(&i.key, body)?);
@@ -751,14 +775,66 @@ impl Node {
     }
 
     pub fn mic_test(&self, on: bool) -> Result<()> {
+        self.mic_test_with(on, false)
+    }
+
+    pub fn mic_test_with(&self, on: bool, loopback: bool) -> Result<()> {
         let mut st = self.0.st.lock();
         st.mic_test = None; // close the device before reopening
         if on && st.voice.is_none() {
             let v = Voice::start(&voice_opts(&st.settings), Box::new(|_| {}))?;
-            v.set_deafened(true); // no playback, no transmit
+            v.set_deafened(!loopback);
+            v.set_loopback(loopback);
             st.mic_test = Some(v);
         }
         Ok(())
+    }
+
+    pub fn audio_stats(&self) -> Option<api::AudioStats> {
+        let st = self.0.st.lock();
+        st.voice
+            .as_ref()
+            .and_then(|v| v.engine.as_ref())
+            .or(st.mic_test.as_ref())
+            .map(|e| e.stats())
+    }
+
+    pub fn network_diagnostics(&self) -> api::NetworkDiagnostics {
+        let i = &self.0;
+        let report = i.ep.net_report().get();
+        let st = i.st.lock();
+        let (mut direct_peers, mut relay_peers) = (0u32, 0u32);
+        for p in st.peers.values() {
+            match crate::net::path_info(&p.conn).0 {
+                ConnKind::Direct => direct_peers += 1,
+                ConnKind::Relay => relay_peers += 1,
+                _ => {}
+            }
+        }
+        api::NetworkDiagnostics {
+            connection_mode: st.settings.connection_mode,
+            active_relay_only: i.active_relay_only,
+            nat_mapping_varies: report.as_ref().and_then(|r| r.mapping_varies_by_dest()),
+            udp_v4: report.as_ref().map(|r| r.udp_v4),
+            udp_v6: report.as_ref().map(|r| r.udp_v6),
+            captive_portal: report.as_ref().and_then(|r| r.captive_portal),
+            preferred_relay: report
+                .as_ref()
+                .and_then(|r| r.preferred_relay.as_ref().map(|u| u.to_string())),
+            direct_peers,
+            relay_peers,
+        }
+    }
+
+    pub async fn force_direct_reconnect(&self) -> api::NetworkDiagnostics {
+        let i = self.0.clone();
+        if !i.active_relay_only {
+            i.ep.network_change().await;
+            // Give iroh's endpoint a short window to probe direct UDP paths and refresh net_report.
+            tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+        }
+        i.emit(Event::Changed);
+        self.network_diagnostics()
     }
 
     pub fn audio_devices(&self) -> api::AudioDevices {
@@ -799,13 +875,28 @@ impl Node {
 
     pub fn set_settings(&self, mut s: Settings) -> Result<()> {
         s.vad_threshold = s.vad_threshold.clamp(0.0, 1.0);
+        s.mic_gain_db = s.mic_gain_db.clamp(-12.0, 12.0);
+        s.ns_level = s.ns_level.min(2);
+        s.noise_suppression = s.ns_level > 0;
         s.relays.retain(|r| r.parse::<iroh::RelayUrl>().is_ok());
         s.relays.truncate(8);
         ensure!(s.ptt_key.len() <= 32, "geçersiz tuş");
         let i = &self.0;
-        i.store.set_meta("settings", &serde_json::to_vec(&s)?)?;
         let mut st = i.st.lock();
+        if st.settings.connection_mode != s.connection_mode {
+            s.relay_only = s.connection_mode == api::ConnectionMode::RelayOnly;
+        } else if st.settings.relay_only != s.relay_only {
+            s.connection_mode = if s.relay_only {
+                api::ConnectionMode::RelayOnly
+            } else {
+                api::ConnectionMode::Auto
+            };
+        }
+        i.store.set_meta("settings", &serde_json::to_vec(&s)?)?;
         if let Some(e) = st.voice.as_ref().and_then(|v| v.engine.as_ref()) {
+            e.apply(&voice_opts(&s));
+        }
+        if let Some(e) = st.mic_test.as_ref() {
             e.apply(&voice_opts(&s));
         }
         st.settings = s;
@@ -1051,10 +1142,15 @@ async fn bind(
 }
 
 pub(crate) fn voice_opts(s: &Settings) -> VoiceOptions {
+    let ns_level = if !s.noise_suppression { 0 } else { s.ns_level.clamp(1, 2) };
     VoiceOptions {
         input: s.input.clone(),
         output: s.output.clone(),
-        noise_suppression: s.noise_suppression,
+        noise_suppression: ns_level > 0,
+        ns_level,
+        auto_gain_control: s.auto_gain_control,
+        mic_gain_db: s.mic_gain_db,
+        quality: s.voice_quality,
         echo_cancellation: s.echo_cancellation,
         push_to_talk: s.push_to_talk,
         ptt_key: s.ptt_key.clone(),
@@ -1262,18 +1358,41 @@ fn space_view(i: &Inner, st: &St, log: &SpaceLog) -> api::SpaceView {
         })
         .collect();
     roles.sort_by_key(|r| std::cmp::Reverse(r.rank));
+    let net_report = i.ep.net_report().get();
+    let symmetric_nat = net_report
+        .as_ref()
+        .and_then(|r| r.mapping_varies_by_dest())
+        == Some(true);
     let members = s
         .members
         .iter()
         .map(|(m, mm)| {
-            let (online, conn, rtt, link) = if *m == me {
-                (true, ConnKind::Me, None, Some(crate::net::my_link(i, st)))
+            let (online, conn, rtt, link, relay_reason) = if *m == me {
+                (true, ConnKind::Me, None, Some(crate::net::my_link(i, st)), None)
             } else if let Some(p) = st.peers.get(m).filter(|p| p.spaces.contains(&s.id)) {
                 let (kind, rtt) = crate::net::path_info(&p.conn);
                 let fresh = p.link.filter(|(_, at)| at.elapsed() < std::time::Duration::from_secs(6));
-                (true, kind, rtt, fresh.map(|(l, _)| l))
+                let link_view = fresh.map(|(l, _)| l);
+                let reason = if kind == ConnKind::Relay {
+                    if s.relay_required {
+                        Some(api::RelayReason::SpacePolicy)
+                    } else if i.active_relay_only {
+                        Some(api::RelayReason::LocalRelayMode)
+                    } else if link_view.is_some_and(|l| l.hidden_ip) {
+                        Some(api::RelayReason::PeerRelayMode)
+                    } else if p.connected_at.elapsed() < std::time::Duration::from_secs(4) {
+                        Some(api::RelayReason::Probing)
+                    } else if symmetric_nat {
+                        Some(api::RelayReason::SymmetricNat)
+                    } else {
+                        Some(api::RelayReason::FirewallOrNat)
+                    }
+                } else {
+                    None
+                };
+                (true, kind, rtt, link_view, reason)
             } else {
-                (false, ConnKind::None, None, None)
+                (false, ConnKind::None, None, None, None)
             };
             let voice = if *m == me {
                 st.voice
@@ -1304,6 +1423,7 @@ fn space_view(i: &Inner, st: &St, log: &SpaceLog) -> api::SpaceView {
                 online,
                 conn,
                 rtt_ms: rtt,
+                relay_reason,
                 link,
                 voice,
             }
@@ -1314,6 +1434,7 @@ fn space_view(i: &Inner, st: &St, log: &SpaceLog) -> api::SpaceView {
         name: s.name.clone(),
         owner: s.owner,
         relay_required: s.relay_required,
+        is_dm: s.is_dm,
         max_file: crate::files::tier(s.relay_required).max_file,
         auto_image: crate::files::tier(s.relay_required).auto_image,
         my_perms: s.perms(&me).names(),

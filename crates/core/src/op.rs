@@ -105,6 +105,8 @@ pub enum OpBody {
         channel: Id,
         ttl_ms: Option<u32>,
     },
+    /// Marks this space as a private chat (DM / group DM). Appended last for postcard compat.
+    MarkDm,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

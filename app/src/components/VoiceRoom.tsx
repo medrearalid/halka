@@ -1,12 +1,12 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { HeadphoneOff, Maximize2, MicOff, Minimize2, MonitorUp, Volume2 } from "lucide-react";
+import { HeadphoneOff, Maximize2, MicOff, Minimize2, MonitorUp, Volume2, Wifi } from "lucide-react";
 import type { ChannelView, Id, MemberView, SpaceView } from "@/ipc";
 import { useApp } from "@/state/store";
 import { has, memberOf } from "@/lib/space";
 import { seatAngles } from "@/lib/seats";
 import { joinVoice } from "@/lib/actions";
 import { cn } from "@/lib/utils";
-import { linkLabel } from "@/lib/link";
+import { linkLabel, relayReasonText } from "@/lib/link";
 import { createStreamDecoder, watchStream } from "@/media/watch";
 import { previewShare } from "@/media/share";
 import { ContextMenu, ContextMenuTrigger } from "@/components/ui/context-menu";
@@ -33,7 +33,7 @@ export function VoiceRoom({ space, channel }: { space: SpaceView; channel: Chann
   // pb-16 keeps the floating VoiceDock (Shell) clear of the lowest seat
   return (
     <div className={cn("voice-stage flex min-h-0 min-w-0 flex-1 flex-col", !fullscreenMember && "pb-16")}>
-      {/* One tile instance per stream across focus changes, so the decoder never restarts. */}
+      {/* Adaptive Bento Focus: one tile instance per stream across focus changes, so the decoder never restarts. */}
       {streams.length > 0 && (
         <div
           className={cn(
@@ -41,13 +41,13 @@ export function VoiceRoom({ space, channel }: { space: SpaceView; channel: Chann
               ? "min-h-0 flex-1"
               : focused
               ? "min-h-0 flex-1 p-3 pb-1"
-              : cn("grid max-h-[46%] shrink-0 content-start gap-2 overflow-y-auto p-3 pb-0", streams.length === 1 ? "grid-cols-1 justify-items-center" : "mx-auto w-full max-w-[150vh] grid-cols-2"),
+              : cn("grid max-h-[50%] shrink-0 content-start gap-2.5 overflow-y-auto p-3 pb-0", streams.length === 1 ? "grid-cols-1 justify-items-center" : "mx-auto w-full max-w-[150vh] grid-cols-2"),
           )}
         >
           {streams.map((id) => (
             <div
               key={id}
-              className={focused ? (id === focused ? "h-full" : "hidden") : cn("w-full", streams.length === 1 && "max-w-[min(560px,75vh)]")}
+              className={focused ? (id === focused ? "h-full" : "hidden") : cn("w-full", streams.length === 1 && "max-w-[min(640px,78vh)]")}
             >
               <StreamTile
                 space={space}
@@ -87,9 +87,9 @@ function Ring({ space, channel, meId, joined }: { space: SpaceView; channel: Cha
   const n = seats.length;
   const box = Math.min(w, h, 560);
   const orbit = n > 1;
-  const avatar = Math.round(orbit
-    ? Math.max(32, Math.min(76, box * 0.16, (box * 2) / n))
-    : Math.max(42, Math.min(116, box * 0.33)));
+  const avatar = Math.round(
+    orbit ? Math.max(32, Math.min(76, box * 0.16, (box * 2) / n)) : Math.max(42, Math.min(116, box * 0.33)),
+  );
   const r = Math.max(0, box / 2 - avatar / 2 - 43);
   const compact = orbit && r < 42;
 
@@ -140,6 +140,7 @@ function Ring({ space, channel, meId, joined }: { space: SpaceView; channel: Cha
 function Seat({ space, m, self, size, style }: { space: SpaceView; m: MemberView; self: boolean; size: number; style: CSSProperties }) {
   const meHidden = useApp((s) => s.snap?.active_relay_only ?? false);
   const conn = linkLabel(m, meHidden);
+  const reason = relayReasonText(m.relay_reason);
   const v = m.voice;
   return (
     <ContextMenu>
@@ -165,17 +166,26 @@ function Seat({ space, m, self, size, style }: { space: SpaceView; m: MemberView
               )}
             </OrbAvatar>
           </button>
-          <div className="mt-2.5 max-w-[110px] truncate text-center text-xs font-medium tracking-tight">{self ? `${m.name} (sen)` : m.name}</div>
+          <div className="mt-2.5 max-w-[120px] truncate text-center text-xs font-medium tracking-tight">{self ? `${m.name} (sen)` : m.name}</div>
           {conn && (
             <Tooltip>
               <TooltipTrigger asChild>
-                <div className="num flex items-center gap-1 text-[10.5px] text-ink-3">
+                <button
+                  type="button"
+                  onClick={() => m.conn === "relay" && useApp.getState().openDialog("app-settings", "privacy")}
+                  className={cn(
+                    "num mt-0.5 flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10.5px] text-ink-3 transition-colors",
+                    m.conn === "relay" && "hover:bg-paper-2 hover:text-warn",
+                  )}
+                >
                   <span className={cn("size-1.5 rounded-full", conn.tone)} />
-                  {conn.text}
-                </div>
+                  <span>{conn.text}</span>
+                </button>
               </TooltipTrigger>
-              <TooltipContent>
+              <TooltipContent className="max-w-64 space-y-1">
                 {conn.detail.map((d) => <div key={d}>{d}</div>)}
+                {reason && <div className="text-warn">Neden: {reason}</div>}
+                {m.conn === "relay" && <div className="text-[10px] text-ink-3">Doğrudan bağlantı seçenekleri için tıkla</div>}
               </TooltipContent>
             </Tooltip>
           )}
@@ -205,11 +215,14 @@ function MiniSeat({ m, space }: { m: MemberView; space: Id }) {
       type="button"
       aria-label={`${m.name} profili`}
       aria-haspopup="dialog"
-      className="flex shrink-0 items-center gap-1.5 rounded-md"
+      className="flex shrink-0 items-center gap-1.5 rounded-full border border-line bg-paper-0/70 py-0.5 pr-2.5 pl-1 transition-colors hover:border-line-2 hover:bg-paper-2"
       onClick={(e) => useApp.getState().openProfile(m.id, space, e.currentTarget)}
     >
-      <OrbAvatar id={m.id} name={m.name} size={28} muted={m.voice?.muted} deafened={m.voice?.deafened} live mini />
+      <OrbAvatar id={m.id} name={m.name} size={26} muted={m.voice?.muted} deafened={m.voice?.deafened} live mini />
       <span className="text-xs text-ink-2">{m.name}</span>
+      {m.conn !== "self" && m.conn !== "none" && (
+        <Wifi className={cn("size-3", m.conn === "direct" ? "text-live" : "text-warn")} />
+      )}
       {m.voice?.muted && <MicOff className="size-3 text-danger" />}
     </button>
   );
@@ -237,6 +250,7 @@ function StreamTile({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const [state, setState] = useState<"connecting" | "live" | "ended" | "error">("connecting");
+  const [dims, setDims] = useState<{ w: number; h: number } | null>(null);
   const self = member === meId;
   const name = memberOf(space, member)?.name ?? "?";
 
@@ -249,16 +263,17 @@ function StreamTile({
   useEffect(() => {
     if (!joined || !canvasRef.current || (self && !native)) return;
     setState("connecting");
+    setDims(null);
     if (self) {
       const decoder = createStreamDecoder(canvasRef.current, {
-        onSize: () => setState("live"),
+        onSize: (w, h) => { setDims({ w, h }); setState("live"); },
         onError: () => setState("error"),
       });
       const off = previewShare(decoder.onPacket);
       return () => { off?.(); decoder.stop(); };
     }
     const h = watchStream(member, canvasRef.current, {
-      onSize: () => setState("live"),
+      onSize: (w, h) => { setDims({ w, h }); setState("live"); },
       onError: () => setState("error"),
       onEnded: () => setState("ended"),
     });
@@ -286,7 +301,7 @@ function StreamTile({
       }}
       className={cn(
         "group relative overflow-hidden bg-paper-0",
-        !watchFullscreen && "rounded-lg border border-line",
+        !watchFullscreen && "rounded-xl border border-line-2 shadow-sm",
         focused ? "h-full w-full" : "aspect-video w-full",
       )}
     >
@@ -306,9 +321,12 @@ function StreamTile({
                 : "Yayına bağlanılıyor…"}
         </div>
       )}
-      <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center gap-1.5 bg-gradient-to-t from-media-scrim to-transparent px-2.5 pt-6 pb-1.5 text-xs text-on-media">
-        <span className="size-1.5 rounded-full bg-live" />
-        <span className="font-medium">{self ? "Senin ekranın" : name}</span>
+      <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 bg-gradient-to-t from-media-scrim to-transparent px-3 pt-8 pb-2 text-xs text-on-media">
+        <span className="flex items-center gap-1.5">
+          <span className="size-1.5 rounded-full bg-live" />
+          <span className="font-medium">{self ? "Senin ekranın" : name}</span>
+        </span>
+        {dims && <span className="num rounded bg-black/40 px-1.5 py-0.5 font-mono text-[10px]">{dims.w}×{dims.h}</span>}
       </div>
       <button
         onClick={(e) => {
@@ -317,7 +335,7 @@ function StreamTile({
           else onToggleFocus();
         }}
         aria-label={watchFullscreen ? "Tam ekrandan çık" : focused ? "Küçült" : "Büyüt"}
-        className="absolute top-2 right-2 grid size-6 place-items-center rounded-md bg-media-scrim text-on-media opacity-0 transition-opacity duration-150 group-hover:opacity-100 focus-visible:opacity-100"
+        className="absolute top-2.5 right-2.5 grid size-7 place-items-center rounded-md bg-media-scrim text-on-media opacity-0 transition-opacity duration-150 group-hover:opacity-100 focus-visible:opacity-100"
       >
         {focused ? <Minimize2 className="size-3.5" /> : <Maximize2 className="size-3.5" />}
       </button>

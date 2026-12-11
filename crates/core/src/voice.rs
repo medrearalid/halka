@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -16,6 +16,7 @@ use parking_lot::Mutex;
 use ringbuf::HeapRb;
 use ringbuf::traits::{Consumer, Producer, Split};
 
+use crate::api::VoiceQuality;
 use crate::id::Id;
 use crate::wire::{DG_STREAM_AUDIO, DG_VOICE};
 
@@ -44,11 +45,39 @@ pub struct VoiceOptions {
     pub input: Option<String>,
     pub output: Option<String>,
     pub noise_suppression: bool,
+    pub ns_level: u8,
+    pub auto_gain_control: bool,
+    pub mic_gain_db: f32,
+    pub quality: VoiceQuality,
     pub echo_cancellation: bool,
     pub push_to_talk: bool,
     /// KeyboardEvent.code (or "Mouse4"/"Mouse5"); polled globally so PTT works while gaming.
     pub ptt_key: String,
     pub vad_threshold: f32,
+}
+
+fn quality_code(q: VoiceQuality) -> u8 {
+    match q {
+        VoiceQuality::Balanced => 0,
+        VoiceQuality::Clear => 1,
+        VoiceQuality::Studio => 2,
+    }
+}
+
+fn quality_from_code(c: u8) -> VoiceQuality {
+    match c {
+        0 => VoiceQuality::Balanced,
+        2 => VoiceQuality::Studio,
+        _ => VoiceQuality::Clear,
+    }
+}
+
+fn quality_bitrate(q: VoiceQuality) -> i32 {
+    match q {
+        VoiceQuality::Balanced => 48_000,
+        VoiceQuality::Clear => 72_000,
+        VoiceQuality::Studio => 112_000,
+    }
 }
 
 struct Peer {
@@ -61,6 +90,9 @@ struct Peer {
     level: f32,
     target: usize,
     calm: usize,
+    last_heard: std::time::Instant,
+    last_sample: f32,
+    plc_used: u8,
     /// Raw received loudness (dBFS), unclamped: diagnostics and tests.
     db: f32,
 }
@@ -99,6 +131,15 @@ struct Shared {
     ptt_vk: AtomicU32,
     vad_threshold: AtomicU32,
     ns: AtomicBool,
+    ns_level: AtomicU8,
+    agc: AtomicBool,
+    mic_gain_db: AtomicU32,
+    quality: AtomicU8,
+    adaptive_bps: AtomicU32,
+    loopback: AtomicBool,
+    input_rate: AtomicU32,
+    output_rate: AtomicU32,
+    bitrate_bps: AtomicU32,
     aec: AtomicBool,
     self_level: AtomicU32,
     transmitting: AtomicBool,
@@ -198,19 +239,59 @@ fn key_down(_: u32) -> bool {
     false // shortcut: global PTT is Windows-only; other OSes rely on focused-window PTT
 }
 
-/// Streaming linear resampler (fine for speech; keeps CPU near zero).
+/// 2nd-order Butterworth low-pass biquad used to prevent aliasing when downsampling.
+struct BiquadLp {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: f32,
+    z2: f32,
+}
+
+impl BiquadLp {
+    fn lowpass(sample_rate: u32, cutoff_hz: f32) -> Self {
+        let w0 = std::f32::consts::TAU * (cutoff_hz / sample_rate as f32).clamp(0.01, 0.48);
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / std::f32::consts::SQRT_2;
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: ((1.0 - cos_w0) * 0.5) / a0,
+            b1: (1.0 - cos_w0) / a0,
+            b2: ((1.0 - cos_w0) * 0.5) / a0,
+            a1: (-2.0 * cos_w0) / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+}
+
+/// Anti-aliased 4-point Catmull-Rom cubic resampler (eliminates linear aliasing & treble loss).
 struct Resampler {
     step: f64,
     pos: f64,
-    prev: f32,
+    hist: [f32; 4],
+    lp: Option<BiquadLp>,
 }
 
 impl Resampler {
     fn new(from: u32, to: u32) -> Self {
+        let lp = (from > to).then(|| BiquadLp::lowpass(from, to as f32 * 0.45));
         Resampler {
             step: from as f64 / to as f64,
             pos: 0.0,
-            prev: 0.0,
+            hist: [0.0; 4],
+            lp,
         }
     }
     /// Feed input samples; emits output samples.
@@ -219,13 +300,23 @@ impl Resampler {
             input.iter().for_each(|s| out(*s));
             return;
         }
-        for &s in input {
+        for &raw in input {
+            let s = match &mut self.lp {
+                Some(f) => f.process(raw),
+                None => raw,
+            };
             while self.pos < 1.0 {
-                out(self.prev + (s - self.prev) * self.pos as f32);
+                let t = self.pos as f32;
+                let [y0, y1, y2, y3] = self.hist;
+                let c0 = y1;
+                let c1 = 0.5 * (y2 - y0);
+                let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+                let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+                out(((c3 * t + c2) * t + c1) * t + c0);
                 self.pos += self.step;
             }
             self.pos -= 1.0;
-            self.prev = s;
+            self.hist = [self.hist[1], self.hist[2], self.hist[3], s];
         }
     }
 }
@@ -270,22 +361,53 @@ fn apm(config: sonora::Config) -> sonora::AudioProcessing {
 }
 
 /// RNNoise (recurrent neural network denoiser) on one 10 ms frame, in place.
-/// Returns its speech probability for the frame.
-fn denoise(rnn: &mut nnnoiseless::DenoiseState, frame: &mut [f32; FRAME10]) -> f32 {
+/// `wet` in 0..=1 blends denoised and original speech so natural mode keeps vocal warmth.
+fn denoise(rnn: &mut nnnoiseless::DenoiseState, frame: &mut [f32; FRAME10], wet: f32) -> f32 {
     let mut scaled = [0f32; FRAME10];
     for (o, i) in scaled.iter_mut().zip(frame.iter()) {
         *o = i * 32768.0; // RNNoise works in 16-bit sample units
     }
     let mut out = [0f32; FRAME10];
     let vad = rnn.process_frame(&mut out, &scaled);
+    let dry = 1.0 - wet;
     for (o, i) in frame.iter_mut().zip(out) {
-        *o = i / 32768.0;
+        *o = *o * dry + (i / 32768.0) * wet;
     }
     vad
 }
 
+fn configure_opus(enc: &mut opus::Encoder, q: VoiceQuality, adaptive_bps: u32) -> u32 {
+    let (app, sig, target_bps, loss_perc, complexity) = match q {
+        VoiceQuality::Balanced => (opus::Application::Voip, opus::Signal::Voice, 48_000, 12, 9),
+        VoiceQuality::Clear => (opus::Application::Voip, opus::Signal::Voice, 72_000, 8, 10),
+        VoiceQuality::Studio => (opus::Application::Audio, opus::Signal::Auto, 112_000, 5, 10),
+    };
+    let bps = if adaptive_bps > 0 {
+        (target_bps as u32).min(adaptive_bps).max(32_000) as i32
+    } else {
+        target_bps
+    };
+    let _ = enc.set_application(app);
+    let _ = enc.set_signal(sig);
+    let _ = enc.set_bitrate(opus::Bitrate::Bits(bps));
+    let _ = enc.set_complexity(complexity);
+    let _ = enc.set_vbr(true);
+    let _ = enc.set_vbr_constraint(false);
+    let _ = enc.set_max_bandwidth(opus::Bandwidth::Fullband);
+    let _ = enc.set_inband_fec(true);
+    let _ = enc.set_packet_loss_perc(loss_perc);
+    bps as u32
+}
+
 impl Voice {
     pub fn start(opts: &VoiceOptions, send: SendFn) -> Result<Voice> {
+        let host = cpal::default_host();
+        let idev = find_device(&host, &opts.input, true)?;
+        let odev = find_device(&host, &opts.output, false)?;
+        let icfg = idev.default_input_config()?;
+        let ocfg = odev.default_output_config()?;
+        let ns_lvl = if !opts.noise_suppression { 0 } else { opts.ns_level.clamp(1, 2) };
+        let init_bps = quality_bitrate(opts.quality) as u32;
         let sh = Arc::new(Shared {
             running: AtomicBool::new(true),
             muted: AtomicBool::new(false),
@@ -295,16 +417,20 @@ impl Voice {
             ptt_vk: AtomicU32::new(virtual_key(&opts.ptt_key)),
             vad_threshold: AtomicU32::new(opts.vad_threshold.to_bits()),
             ns: AtomicBool::new(opts.noise_suppression),
+            ns_level: AtomicU8::new(ns_lvl),
+            agc: AtomicBool::new(opts.auto_gain_control),
+            mic_gain_db: AtomicU32::new(opts.mic_gain_db.clamp(-12.0, 12.0).to_bits()),
+            quality: AtomicU8::new(quality_code(opts.quality)),
+            adaptive_bps: AtomicU32::new(0),
+            loopback: AtomicBool::new(false),
+            input_rate: AtomicU32::new(icfg.sample_rate()),
+            output_rate: AtomicU32::new(ocfg.sample_rate()),
+            bitrate_bps: AtomicU32::new(init_bps),
             aec: AtomicBool::new(opts.echo_cancellation),
             self_level: AtomicU32::new(0),
             transmitting: AtomicBool::new(false),
             mixer: Mutex::new(Mixer::default()),
         });
-        let host = cpal::default_host();
-        let idev = find_device(&host, &opts.input, true)?;
-        let odev = find_device(&host, &opts.output, false)?;
-        let icfg = idev.default_input_config()?;
-        let ocfg = odev.default_output_config()?;
 
         let (mut cap_tx, cap_rx) = HeapRb::<f32>::new(RATE as usize).split();
         let (mut ref_tx, ref_rx) = HeapRb::<f32>::new(RATE as usize).split();
@@ -374,6 +500,11 @@ impl Voice {
         let orate = ocfg.sample_rate();
         let sh_out = sh.clone();
         let mut mixbuf: Vec<f32> = Vec::new();
+        let mut monobuf: Vec<f32> = Vec::new();
+        let mut left_in: Vec<f32> = Vec::new();
+        let mut right_in: Vec<f32> = Vec::new();
+        let mut l_out: Vec<f32> = Vec::new();
+        let mut r_out: Vec<f32> = Vec::new();
         let mut rs_l = Resampler::new(RATE, orate);
         let mut rs_r = Resampler::new(RATE, orate);
         let mut pending: VecDeque<(f32, f32)> = VecDeque::new();
@@ -382,16 +513,18 @@ impl Voice {
             let need48 = ((frames as f64) * RATE as f64 / orate as f64).ceil() as usize + 2;
             if pending.len() < frames {
                 mixbuf.clear();
-                mix(&sh_out, need48, &mut mixbuf, &mut ref_tx);
-                let (mut l, mut r) = (
-                    Vec::with_capacity(frames + 4),
-                    Vec::with_capacity(frames + 4),
-                );
-                let left: Vec<f32> = mixbuf.chunks(2).map(|c| c[0]).collect();
-                let right: Vec<f32> = mixbuf.chunks(2).map(|c| c[1]).collect();
-                rs_l.push(&left, |s| l.push(s));
-                rs_r.push(&right, |s| r.push(s));
-                pending.extend(l.into_iter().zip(r));
+                mix(&sh_out, need48, &mut mixbuf, &mut monobuf, &mut ref_tx);
+                left_in.clear();
+                right_in.clear();
+                for c in mixbuf.chunks_exact(2) {
+                    left_in.push(c[0]);
+                    right_in.push(c[1]);
+                }
+                l_out.clear();
+                r_out.clear();
+                rs_l.push(&left_in, |s| l_out.push(s));
+                rs_r.push(&right_in, |s| r_out.push(s));
+                pending.extend(l_out.iter().copied().zip(r_out.iter().copied()));
             }
             for f in out.chunks_mut(och) {
                 let (l, r) = pending.pop_front().unwrap_or((0.0, 0.0));
@@ -455,13 +588,51 @@ impl Voice {
     pub fn set_ptt(&self, down: bool) {
         self.sh.ptt_down.store(down, Relaxed)
     }
+    pub fn set_loopback(&self, on: bool) {
+        self.sh.loopback.store(on, Relaxed);
+        let mut m = self.sh.mixer.lock();
+        if on {
+            m.pans.insert(Id::ZERO, 0.0);
+        } else {
+            m.pans.remove(&Id::ZERO);
+            m.peers.remove(&Id::ZERO);
+        }
+    }
+    pub fn set_adaptive_bps(&self, bps: u32) {
+        self.sh.adaptive_bps.store(bps, Relaxed);
+    }
+    pub fn stats(&self) -> crate::api::AudioStats {
+        let m = self.sh.mixer.lock();
+        let avg_target = if m.peers.is_empty() {
+            TARGET_MIN
+        } else {
+            m.peers.values().map(|p| p.target).sum::<usize>() / m.peers.len()
+        };
+        crate::api::AudioStats {
+            quality: quality_from_code(self.sh.quality.load(Relaxed)),
+            bitrate_bps: self.sh.bitrate_bps.load(Relaxed),
+            ns_level: self.sh.ns_level.load(Relaxed),
+            agc: self.sh.agc.load(Relaxed),
+            mic_gain_db: f32::from_bits(self.sh.mic_gain_db.load(Relaxed)),
+            input_rate: self.sh.input_rate.load(Relaxed),
+            output_rate: self.sh.output_rate.load(Relaxed),
+            jitter_ms: ((avg_target * 1000) / RATE as usize) as u32,
+        }
+    }
     pub fn apply(&self, o: &VoiceOptions) {
+        let ns_lvl = if !o.noise_suppression { 0 } else { o.ns_level.clamp(1, 2) };
         self.sh.push_to_talk.store(o.push_to_talk, Relaxed);
         self.sh.ptt_vk.store(virtual_key(&o.ptt_key), Relaxed);
         self.sh
             .vad_threshold
             .store(o.vad_threshold.to_bits(), Relaxed);
         self.sh.ns.store(o.noise_suppression, Relaxed);
+        self.sh.ns_level.store(ns_lvl, Relaxed);
+        self.sh.agc.store(o.auto_gain_control, Relaxed);
+        self.sh
+            .mic_gain_db
+            .store(o.mic_gain_db.clamp(-12.0, 12.0).to_bits(), Relaxed);
+        self.sh.quality.store(quality_code(o.quality), Relaxed);
         self.sh.aec.store(o.echo_cancellation, Relaxed);
     }
     pub fn set_volume(&self, peer: Id, v: f32) {
@@ -484,10 +655,16 @@ impl Voice {
     /// Levels (0..1) of self and every peer, for the UI.
     pub fn levels(&self, me: Id) -> Vec<(Id, f32)> {
         let m = self.sh.mixer.lock();
-        let mut v: Vec<(Id, f32)> = m.peers.iter().map(|(id, p)| (*id, p.level)).collect();
+        let mut v: Vec<(Id, f32)> = m
+            .peers
+            .iter()
+            .filter(|(id, _)| **id != Id::ZERO)
+            .map(|(id, p)| (*id, p.level))
+            .collect();
         let raw = f32::from_bits(self.sh.self_level.load(Relaxed));
-        // the mic test (deafened, no peers) shows the raw level so the threshold can be tuned
-        let test = self.sh.deafened.load(Relaxed) && m.peers.is_empty();
+        // the mic test (deafened/loopback, no remote peers) shows the raw level so the threshold can be tuned
+        let test = (self.sh.deafened.load(Relaxed) || self.sh.loopback.load(Relaxed))
+            && m.peers.keys().all(|id| *id == Id::ZERO);
         let tx = self.sh.transmitting.load(Relaxed);
         v.push((me, if tx || test { raw } else { 0.0 }));
         v
@@ -539,6 +716,14 @@ fn receive_stream_into(sh: &Shared, peer: Id, dg: &[u8]) {
             }
         };
         let mut pcm = [0f32; FRAME20 * 2 * 3];
+        // After >=2s of silence, treat as a fresh talk-spurt so u16 seq wraparound never drops audio.
+        if p.heard.elapsed() >= Duration::from_secs(2) {
+            p.last_seq = None;
+            p.primed = false;
+            p.target = STREAM_TARGET;
+            p.calm = 0;
+            p.queue.clear();
+        }
         if let Some(last) = p.last_seq {
             let gap = seq.wrapping_sub(last) as i16;
             if gap <= 0 {
@@ -574,8 +759,14 @@ impl StreamAudioEncoder {
     pub fn new() -> Result<Self> {
         let mut enc = opus::Encoder::new(RATE, opus::Channels::Stereo, opus::Application::Audio)?;
         enc.set_bitrate(opus::Bitrate::Bits(128_000))?;
+        let _ = enc.set_complexity(10);
+        let _ = enc.set_vbr(true);
+        let _ = enc.set_vbr_constraint(false);
+        let _ = enc.set_max_bandwidth(opus::Bandwidth::Fullband);
+        let _ = enc.set_inband_fec(true);
+        let _ = enc.set_packet_loss_perc(10);
         // stays under QUIC's ~1200-byte datagram limit; a bigger frame fails to encode and is skipped
-        Ok(Self { enc, seq: 0, buf: vec![0; 1000] })
+        Ok(Self { enc, seq: 0, buf: vec![0; 1160] })
     }
 
     pub fn encode(&mut self, pcm: &[f32]) -> Option<Vec<u8>> {
@@ -616,11 +807,22 @@ fn receive_into(sh: &Shared, peer: Id, dg: &[u8]) {
                     level: 0.0,
                     target: TARGET_MIN,
                     calm: 0,
+                    last_heard: std::time::Instant::now(),
+                    last_sample: 0.0,
+                    plc_used: 0,
                     db: -200.0,
                 })
             }
         };
         let mut pcm = [0f32; FRAME20 * 3];
+        // After >=2s of silence/AFK, treat as a fresh talk-spurt so u16 seq wraparound never drops audio.
+        if p.last_heard.elapsed() >= Duration::from_secs(2) {
+            p.last_seq = None;
+            p.primed = false;
+            p.target = TARGET_MIN;
+            p.calm = 0;
+            p.queue.clear();
+        }
         if let Some(last) = p.last_seq {
             let gap = seq.wrapping_sub(last) as i16;
             if gap <= 0 {
@@ -638,6 +840,7 @@ fn receive_into(sh: &Shared, peer: Id, dg: &[u8]) {
             }
         }
         p.last_seq = Some(seq);
+        p.last_heard = std::time::Instant::now();
         if let Ok(n) = p.dec.decode_float(pkt, &mut pcm, false) {
             p.queue.extend(&pcm[..n]);
             #[cfg(feature = "test-tone")]
@@ -651,11 +854,18 @@ fn receive_into(sh: &Shared, peer: Id, dg: &[u8]) {
 }
 
 /// Pull `frames` 48 kHz stereo frames from all peers into `out` (interleaved L,R).
-fn mix(sh: &Shared, frames: usize, out: &mut Vec<f32>, reference: &mut impl Producer<Item = f32>) {
+fn mix(
+    sh: &Shared,
+    frames: usize,
+    out: &mut Vec<f32>,
+    mono: &mut Vec<f32>,
+    reference: &mut impl Producer<Item = f32>,
+) {
     out.resize(frames * 2, 0.0);
     out.fill(0.0);
     let deaf = sh.deafened.load(Relaxed);
-    let mut mono = vec![0f32; frames];
+    mono.resize(frames, 0.0);
+    mono.fill(0.0);
     {
         let mut m = sh.mixer.lock();
         for p in m.peers.values_mut() {
@@ -670,12 +880,40 @@ fn mix(sh: &Shared, frames: usize, out: &mut Vec<f32>, reference: &mut impl Prod
             let (gl, gr) = (theta.cos() * p.volume, theta.sin() * p.volume);
             let mut energy = 0.0;
             for i in 0..frames {
-                let Some(s) = p.queue.pop_front() else {
-                    // underrun: this link needs more cushion
-                    p.primed = false;
-                    p.target = (p.target + FRAME20).min(TARGET_MAX);
-                    p.calm = 0;
-                    break;
+                let s = match p.queue.pop_front() {
+                    Some(s) => {
+                        p.plc_used = 0;
+                        p.last_sample = s;
+                        s
+                    }
+                    None => {
+                        // Bridge brief single-packet jitter with Opus PLC before unpriming,
+                        // and ramp smoothly toward zero to eliminate audible underrun clicks.
+                        if p.plc_used < 1 {
+                            let mut plc = [0f32; FRAME20];
+                            if let Ok(n) = p.dec.decode_float(&[], &mut plc, false) && n > 0 {
+                                p.plc_used += 1;
+                                p.queue.extend(&plc[..n]);
+                                if let Some(s) = p.queue.pop_front() {
+                                    p.last_sample = s;
+                                    energy += s * s;
+                                    out[i * 2] += s * gl;
+                                    out[i * 2 + 1] += s * gr;
+                                    mono[i] += s * p.volume;
+                                    continue;
+                                }
+                            }
+                        }
+                        p.primed = false;
+                        p.target = (p.target + FRAME20).min(TARGET_MAX);
+                        p.calm = 0;
+                        for j in i..frames {
+                            p.last_sample *= 0.90;
+                            out[j * 2] += p.last_sample * gl;
+                            out[j * 2 + 1] += p.last_sample * gr;
+                        }
+                        break;
+                    }
                 };
                 energy += s * s;
                 out[i * 2] += s * gl;
@@ -735,7 +973,7 @@ fn mix(sh: &Shared, frames: usize, out: &mut Vec<f32>, reference: &mut impl Prod
         out.fill(0.0);
         mono.fill(0.0);
     }
-    for s in mono {
+    for s in mono.iter().copied() {
         let _ = reference.try_push(s);
     }
 }
@@ -746,7 +984,8 @@ fn process(
     mut reference: impl Consumer<Item = f32>,
     send: SendFn,
 ) {
-    let (mut ns, mut aec) = (sh.ns.load(Relaxed), sh.aec.load(Relaxed));
+    let (mut ns_lvl, mut aec) = (sh.ns_level.load(Relaxed), sh.aec.load(Relaxed));
+    let (mut cur_q, mut cur_abps) = (sh.quality.load(Relaxed), sh.adaptive_bps.load(Relaxed));
     let mut front = apm(apm_config(aec));
     let mut agc = apm(agc_config());
     let mut rnn = nnnoiseless::DenoiseState::new();
@@ -757,9 +996,8 @@ fn process(
         Ok(e) => e,
         Err(e) => return tracing::error!("opus: {e}"),
     };
-    let _ = enc.set_bitrate(opus::Bitrate::Bits(40_000));
-    let _ = enc.set_inband_fec(true);
-    let _ = enc.set_packet_loss_perc(8);
+    let active_bps = configure_opus(&mut enc, quality_from_code(cur_q), cur_abps);
+    sh.bitrate_bps.store(active_bps, Relaxed);
     let (mut inp, mut rf, mut outp) = ([0f32; FRAME10], [0f32; FRAME10], [0f32; FRAME10]);
     let mut frame20 = Vec::with_capacity(FRAME20);
     let mut seq: u16 = 0;
@@ -774,10 +1012,16 @@ fn process(
         while cap.occupied_len() > FRAME10 * 8 {
             cap.skip(FRAME10);
         }
-        let (n2, a2) = (sh.ns.load(Relaxed), sh.aec.load(Relaxed));
-        if (n2, a2) != (ns, aec) {
-            (ns, aec) = (n2, a2);
+        let (nl2, a2) = (sh.ns_level.load(Relaxed), sh.aec.load(Relaxed));
+        if (nl2, a2) != (ns_lvl, aec) {
+            (ns_lvl, aec) = (nl2, a2);
             front.apply_config(apm_config(aec));
+        }
+        let (q2, ab2) = (sh.quality.load(Relaxed), sh.adaptive_bps.load(Relaxed));
+        if (q2, ab2) != (cur_q, cur_abps) {
+            (cur_q, cur_abps) = (q2, ab2);
+            let bps = configure_opus(&mut enc, quality_from_code(cur_q), cur_abps);
+            sh.bitrate_bps.store(bps, Relaxed);
         }
         cap.pop_slice(&mut inp);
         let got = reference.pop_slice(&mut rf);
@@ -792,20 +1036,29 @@ fn process(
         {
             outp = inp;
         }
-        let vad = if ns {
-            denoise(&mut rnn, &mut outp)
-        } else {
-            1.0
+        let vad = match ns_lvl {
+            1 => denoise(&mut rnn, &mut outp, 0.72),
+            2 => denoise(&mut rnn, &mut outp, 1.0),
+            _ => 1.0,
         };
         vad_max = vad_max.max(vad);
+        let gain_db = f32::from_bits(sh.mic_gain_db.load(Relaxed));
+        if gain_db.abs() > 0.05 {
+            let g = 10f32.powf(gain_db / 20.0);
+            for s in outp.iter_mut() {
+                *s = (*s * g).clamp(-1.0, 1.0);
+            }
+        }
         // gate threshold and meter use the level before AGC, so saved thresholds keep their meaning
         raw_energy += outp.iter().map(|s| s * s).sum::<f32>();
-        let mut gained = [0f32; FRAME10];
-        if agc
-            .process_capture_f32(&[&outp], &mut [&mut gained])
-            .is_ok()
-        {
-            outp = gained;
+        if sh.agc.load(Relaxed) {
+            let mut gained = [0f32; FRAME10];
+            if agc
+                .process_capture_f32(&[&outp], &mut [&mut gained])
+                .is_ok()
+            {
+                outp = gained;
+            }
         }
         frame20.extend_from_slice(&outp);
         if frame20.len() < FRAME20 {
@@ -814,15 +1067,19 @@ fn process(
         let level = level_of(&[(raw_energy / FRAME20 as f32).sqrt()]);
         raw_energy = 0.0;
         sh.self_level.store(level.to_bits(), Relaxed);
-        let open = if sh.muted.load(Relaxed) || sh.deafened.load(Relaxed) {
+        let loopback = sh.loopback.load(Relaxed);
+        let open = if sh.muted.load(Relaxed) || (sh.deafened.load(Relaxed) && !loopback) {
             false
+        } else if loopback {
+            true
         } else if sh.push_to_talk.load(Relaxed) {
             sh.ptt_down.load(Relaxed) || key_down(sh.ptt_vk.load(Relaxed))
         } else {
             // with the denoiser on, the gate opens on actual speech, not on any loud sound
             // (keyboard, mouse clicks, fans); the threshold stays a floor on loudness
             let loud = level >= f32::from_bits(sh.vad_threshold.load(Relaxed));
-            if loud && (!ns || vad_max >= VAD_SPEECH) {
+            let vad_floor = if ns_lvl == 1 { 0.45 } else { VAD_SPEECH };
+            if loud && (ns_lvl == 0 || vad_max >= vad_floor) {
                 hang = HANGOVER_FRAMES;
             }
             hang = hang.saturating_sub(1);
@@ -839,7 +1096,9 @@ fn process(
         // seq advances while silent too, so receivers see a talk-spurt restart, not loss
         seq = seq.wrapping_add(1);
         if let Some(p) = encoded {
-            if open {
+            if loopback {
+                receive_into(&sh, Id::ZERO, &p);
+            } else if open {
                 preroll.drain(..).for_each(&send);
                 send(p);
             } else if !sh.muted.load(Relaxed) && !sh.deafened.load(Relaxed) {
@@ -923,6 +1182,15 @@ mod tests {
             ptt_vk: AtomicU32::new(0),
             vad_threshold: AtomicU32::new(0),
             ns: AtomicBool::new(true),
+            ns_level: AtomicU8::new(1),
+            agc: AtomicBool::new(true),
+            mic_gain_db: AtomicU32::new(0.0f32.to_bits()),
+            quality: AtomicU8::new(1),
+            adaptive_bps: AtomicU32::new(0),
+            loopback: AtomicBool::new(false),
+            input_rate: AtomicU32::new(RATE),
+            output_rate: AtomicU32::new(RATE),
+            bitrate_bps: AtomicU32::new(72_000),
             aec: AtomicBool::new(true),
             self_level: AtomicU32::new(0),
             transmitting: AtomicBool::new(false),
@@ -955,7 +1223,8 @@ mod tests {
         assert!((FRAME20..=TARGET_MIN + SLACK).contains(&queued), "{queued}");
         let (mut rb_tx, _rb_rx) = HeapRb::<f32>::new(RATE as usize).split();
         let mut out = Vec::new();
-        mix(&sh, queued, &mut out, &mut rb_tx);
+        let mut mono = Vec::new();
+        mix(&sh, queued, &mut out, &mut mono, &mut rb_tx);
         let (l, r): (f32, f32) = out
             .chunks(2)
             .fold((0.0, 0.0), |(l, r), c| (l + c[0].abs(), r + c[1].abs()));
@@ -976,7 +1245,8 @@ mod tests {
         assert_eq!(target(&sh), STREAM_TARGET);
         let (mut rb_tx, _rb_rx) = HeapRb::<f32>::new(RATE as usize).split();
         let mut out = Vec::new();
-        mix(&sh, FRAME20 * 4, &mut out, &mut rb_tx); // asks for more than is queued
+        let mut mono = Vec::new();
+        mix(&sh, FRAME20 * 4, &mut out, &mut mono, &mut rb_tx); // asks for more than is queued
         assert_eq!(target(&sh), STREAM_TARGET + FRAME20 * 2, "underrun grows the cushion");
         // a long calm period shrinks it back, never below the floor
         for _ in 0..12 {
@@ -984,7 +1254,7 @@ mod tests {
         }
         for _ in 0..(CALM_SAMPLES / FRAME20 * 3) {
             receive_stream_into(&sh, peer, &enc.encode(&pcm).unwrap());
-            mix(&sh, FRAME20, &mut out, &mut rb_tx);
+            mix(&sh, FRAME20, &mut out, &mut mono, &mut rb_tx);
         }
         assert_eq!(target(&sh), STREAM_TARGET);
     }
@@ -1056,7 +1326,7 @@ mod tests {
                 *x = ((seed >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0) * 0.05;
             }
             let before: f64 = f.iter().map(|x| (*x as f64).powi(2)).sum();
-            let vad = denoise(&mut rnn, &mut f);
+            let vad = denoise(&mut rnn, &mut f, 1.0);
             if k > 50 {
                 e_in += before;
                 e_out += f.iter().map(|x| (*x as f64).powi(2)).sum::<f64>();
@@ -1083,5 +1353,34 @@ mod tests {
     fn level_scale() {
         assert_eq!(level_of(&[0.0; 10]), 0.0);
         assert!(level_of(&[1.0; 10]) > 0.99);
+    }
+
+    #[test]
+    fn resampler_downsample_and_afk_wraparound() {
+        let mut r = Resampler::new(96_000, 48_000);
+        let mut n = 0;
+        r.push(&vec![0.25; 96_000], |_| n += 1);
+        assert!((n as i32 - 48_000).abs() < 4, "{n}");
+
+        // Simulate a peer returning after >11 minutes of silence (seq wrapped past 32768)
+        let sh = shared();
+        let peer = Id([4; 32]);
+        sh.mixer.lock().pans.insert(peer, 0.0);
+        let mut enc =
+            opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::Voip).unwrap();
+        let sine: Vec<f32> = (0..FRAME20).map(|i| (i as f32 * 0.05).sin() * 0.4).collect();
+        let mut dg0 = vec![DG_VOICE, 0, 0];
+        dg0.extend(enc.encode_vec_float(&sine, 1000).unwrap());
+        receive_into(&sh, peer, &dg0);
+        {
+            let mut m = sh.mixer.lock();
+            m.peers.get_mut(&peer).unwrap().last_heard -= Duration::from_secs(660);
+        }
+        // seq = 33000 -> wrapping_sub(0) as i16 is negative, yet >2s AFK must reset and decode
+        let mut dg1 = vec![DG_VOICE];
+        dg1.extend_from_slice(&33_000u16.to_le_bytes());
+        dg1.extend(enc.encode_vec_float(&sine, 1000).unwrap());
+        receive_into(&sh, peer, &dg1);
+        assert!(sh.mixer.lock().peers[&peer].queue.len() >= FRAME20);
     }
 }

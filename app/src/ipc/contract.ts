@@ -53,6 +53,17 @@ export interface RoleView {
 
 export type ConnKind = "self" | "direct" | "relay" | "none";
 
+export type RelayReason =
+  | "space_policy"
+  | "local_relay_mode"
+  | "peer_relay_mode"
+  | "symmetric_nat"
+  | "firewall_or_nat"
+  | "probing";
+
+export type VoiceQuality = "balanced" | "clear" | "studio";
+export type ConnectionMode = "auto" | "direct_only" | "relay_only";
+
 export interface VoiceState {
   channel: Id;
   muted: boolean;
@@ -70,6 +81,7 @@ export interface MemberView {
   /** Our link to this member. */
   conn: ConnKind;
   rtt_ms: number | null;
+  relay_reason: RelayReason | null;
   /** The member's own link report (ours for us); null from older clients. */
   link: LinkView | null;
   voice: VoiceState | null;
@@ -100,6 +112,7 @@ export interface SpaceView {
   owner: Id;
   /** Members connect only through relays; inactive on this device until relay-only is active. */
   relay_required: boolean;
+  is_dm: boolean;
   /** Trust tier limits (bytes): largest attachment; largest image that loads without a click. */
   max_file: number;
   auto_image: number;
@@ -151,6 +164,12 @@ export interface Settings {
   /** Custom relay URLs; empty = built-in public relays. Requires restart. */
   relays: string[];
   noise_suppression: boolean;
+  /** 0 = off, 1 = natural, 2 = strong */
+  ns_level: number;
+  auto_gain_control: boolean;
+  mic_gain_db: number;
+  voice_quality: VoiceQuality;
+  connection_mode: ConnectionMode;
   echo_cancellation: boolean;
   /** Push-to-talk instead of voice activity. */
   push_to_talk: boolean;
@@ -161,6 +180,35 @@ export interface Settings {
   /** Hear people from the side of the ring they sit on. */
   spatial_audio: boolean;
   quick_share_full_screen: boolean;
+}
+
+export interface AudioStats {
+  quality: VoiceQuality;
+  bitrate_bps: number;
+  ns_level: number;
+  agc: boolean;
+  mic_gain_db: number;
+  input_rate: number;
+  output_rate: number;
+  jitter_ms: number;
+}
+
+export interface NetworkDiagnostics {
+  connection_mode: ConnectionMode;
+  active_relay_only: boolean;
+  nat_mapping_varies: boolean | null;
+  udp_v4: boolean | null;
+  udp_v6: boolean | null;
+  captive_portal: boolean | null;
+  preferred_relay: string | null;
+  direct_peers: number;
+  relay_peers: number;
+}
+
+export interface FirewallStatus {
+  supported: boolean;
+  allowed: boolean;
+  exe: string;
 }
 
 export interface Snapshot {
@@ -192,6 +240,7 @@ export interface Commands {
   profile_photo: { args: { member: Id; hash: Id }; ret: string };
 
   create_space: { args: { name: string; relayRequired: boolean }; ret: Id };
+  create_dm: { args: { name: string; relayRequired: boolean }; ret: Id };
   /** Accepts a "halka:…" invite code. Resolves with the space id once joined. */
   join_space: { args: { code: string }; ret: Id };
   leave_space: { args: { space: Id }; ret: void };
@@ -267,7 +316,12 @@ export interface Commands {
   /** 0..2, 1 = unchanged */
   set_peer_volume: { args: { member: Id; volume: number }; ret: void };
   /** Local microphone test outside a room: feeds `levels` for self, sends nothing. */
-  mic_test: { args: { on: boolean }; ret: void };
+  mic_test: { args: { on: boolean; loopback?: boolean }; ret: void };
+  audio_stats: { args: {}; ret: AudioStats | null };
+  network_diagnostics: { args: {}; ret: NetworkDiagnostics };
+  force_direct_reconnect: { args: {}; ret: NetworkDiagnostics };
+  firewall_status: { args: {}; ret: FirewallStatus };
+  fix_firewall: { args: {}; ret: FirewallStatus };
   audio_devices: { args: {}; ret: AudioDevices };
   set_audio_devices: { args: { input: string | null; output: string | null }; ret: void };
 

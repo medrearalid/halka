@@ -59,6 +59,35 @@ pub struct VoiceState {
     pub streaming: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceQuality {
+    Balanced,
+    #[default]
+    Clear,
+    Studio,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionMode {
+    #[default]
+    Auto,
+    DirectOnly,
+    RelayOnly,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayReason {
+    SpacePolicy,
+    LocalRelayMode,
+    PeerRelayMode,
+    SymmetricNat,
+    FirewallOrNat,
+    Probing,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct MemberView {
     pub id: Id,
@@ -70,6 +99,7 @@ pub struct MemberView {
     /// Our link to this member.
     pub conn: ConnKind,
     pub rtt_ms: Option<u32>,
+    pub relay_reason: Option<RelayReason>,
     /// The member's own link report (ours for us); None from clients that don't send one.
     pub link: Option<crate::wire::Link>,
     pub voice: Option<VoiceState>,
@@ -91,6 +121,7 @@ pub struct SpaceView {
     pub owner: Id,
     /// Members connect only through relays; inactive here until relay-only is on.
     pub relay_required: bool,
+    pub is_dm: bool,
     /// Trust tier limits: largest attachment, and largest image that loads without a click.
     pub max_file: u64,
     pub auto_image: u64,
@@ -126,6 +157,12 @@ pub struct Settings {
     pub relay_auto: bool,
     pub relays: Vec<String>,
     pub noise_suppression: bool,
+    /// 0 = off, 1 = natural (wet/dry blend), 2 = strong (full RNNoise)
+    pub ns_level: u8,
+    pub auto_gain_control: bool,
+    pub mic_gain_db: f32,
+    pub voice_quality: VoiceQuality,
+    pub connection_mode: ConnectionMode,
     pub echo_cancellation: bool,
     pub push_to_talk: bool,
     pub ptt_key: String,
@@ -144,6 +181,11 @@ impl Default for Settings {
             relay_auto: false,
             relays: vec![],
             noise_suppression: true,
+            ns_level: 1,
+            auto_gain_control: true,
+            mic_gain_db: 0.0,
+            voice_quality: VoiceQuality::Clear,
+            connection_mode: ConnectionMode::Auto,
             echo_cancellation: true,
             push_to_talk: false,
             ptt_key: "KeyV".into(),
@@ -154,6 +196,31 @@ impl Default for Settings {
             output: None,
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct NetworkDiagnostics {
+    pub connection_mode: ConnectionMode,
+    pub active_relay_only: bool,
+    pub nat_mapping_varies: Option<bool>,
+    pub udp_v4: Option<bool>,
+    pub udp_v6: Option<bool>,
+    pub captive_portal: Option<bool>,
+    pub preferred_relay: Option<String>,
+    pub direct_peers: u32,
+    pub relay_peers: u32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AudioStats {
+    pub quality: VoiceQuality,
+    pub bitrate_bps: u32,
+    pub ns_level: u8,
+    pub agc: bool,
+    pub mic_gain_db: f32,
+    pub input_rate: u32,
+    pub output_rate: u32,
+    pub jitter_ms: u32,
 }
 
 #[derive(Clone, Debug, Serialize)]

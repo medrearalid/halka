@@ -55,3 +55,16 @@ export function outranks(space: SpaceView, meId: Id, target: MemberView): boolea
 }
 
 export const hex = (c: number) => `#${(c & 0xffffff).toString(16).padStart(6, "0")}`;
+
+export function dmPeers(space: SpaceView, meId: Id): MemberView[] {
+  return space.members.filter((m) => m.id !== meId);
+}
+
+export function spaceDisplayName(space: SpaceView, meId: Id): string {
+  if (!space.is_dm) return space.name;
+  const others = dmPeers(space, meId);
+  if (others.length === 0) return space.name || "Özel Sohbet";
+  if (others.length === 1) return others[0].name;
+  if (others.length === 2) return `${others[0].name}, ${others[1].name}`;
+  return `${others[0].name}, ${others[1].name} (+${others.length - 2})`;
+}

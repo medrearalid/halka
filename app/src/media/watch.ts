@@ -140,16 +140,30 @@ export function watchStream(member: string, canvas: HTMLCanvasElement, cb: Watch
   const offEnded = on("stream_ended", (e) => e.member === member && cb.onEnded?.());
   let stopped = false;
   let watching = false;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
   void makeChannel(decoder.onPacket).then((channel) => {
     if (stopped) return;
-    watching = true;
-    call("watch", { member, channel }).catch((e) => cb.onError?.(String(e)));
+    const attempt = (n: number) => {
+      if (stopped) return;
+      watching = true;
+      call("watch", { member, channel }).catch((e) => {
+        watching = false;
+        if (stopped) return;
+        if (n < 4) {
+          retryTimer = setTimeout(() => attempt(n + 1), 800 * (n + 1));
+        } else {
+          cb.onError?.(String(e));
+        }
+      });
+    };
+    attempt(0);
   });
 
   return {
     stop() {
       if (stopped) return;
       stopped = true;
+      if (retryTimer) clearTimeout(retryTimer);
       offEnded();
       decoder.stop();
       if (watching) void call("unwatch", { member }).catch(() => {});

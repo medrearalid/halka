@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type ChangeEvent, type ReactNode } from "react";
-import { Copy, Pencil, ShieldCheck } from "lucide-react";
+import { Copy, Pencil, ShieldCheck, Wifi } from "lucide-react";
 import { call, type Id, type Me, type ProfileView } from "@/ipc";
 import { copy } from "@/lib/actions";
+import { relayReasonText } from "@/lib/link";
 import { DEFAULT_ORB, encodePhoto, MAX_BIO, preparePhoto, profileColor } from "@/lib/profile";
 import { memberOf } from "@/lib/space";
 import { cn } from "@/lib/utils";
@@ -78,6 +79,29 @@ export function ProfilePanel({ member, space, compact = false, children }: {
                     </li>
                   ))}
                 </ul>
+              </section>
+            )}
+            {!self && peer && peer.online && (
+              <section className="rounded-md border border-line bg-paper-0/70 p-2.5 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5 font-medium text-ink-1">
+                    <Wifi className={cn("size-3.5", peer.conn === "direct" ? "text-live" : "text-warn")} />
+                    {peer.conn === "direct" ? "Doğrudan P2P Bağlantı" : "Relay Üzerinden Bağlı"}
+                  </span>
+                  {peer.rtt_ms !== null && <span className="num font-mono text-[11px] text-ink-3">{peer.rtt_ms} ms</span>}
+                </div>
+                {peer.conn === "relay" && (
+                  <div className="mt-1 flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-ink-3">{relayReasonText(peer.relay_reason) ?? "Doğrudan bağlantı kurulamadı"}</span>
+                    <button
+                      type="button"
+                      onClick={() => useApp.getState().openDialog("app-settings", "privacy")}
+                      className="shrink-0 text-[11px] font-medium text-copper hover:underline"
+                    >
+                      Düzelt →
+                    </button>
+                  </div>
+                )}
               </section>
             )}
             <details>

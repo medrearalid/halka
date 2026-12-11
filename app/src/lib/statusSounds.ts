@@ -8,29 +8,43 @@ const timbres = {
   wood: { attack: 5, decay: 1.5, partials: [[1, 0.71, 0], [1.63, 0.21, 2.4], [2.76, 0.08, 7]] },
   glass: { attack: 8, decay: 1.05, partials: [[1, 0.69, 0], [2, 0.17, 1.5], [2.78, 0.14, 3.8]] },
   air: { attack: 29, decay: 0.85, partials: [[1, 0.75, 0], [1.47, 0.17, 0.8], [2, 0.08, 2]] },
+  /** Halka's signature warm metallic copper resonance with slight detuned overtone shimmer. */
+  copper: { attack: 6, decay: 1.1, partials: [[1, 0.64, 0], [1.006, 0.16, 0.4], [2.01, 0.14, 1.8], [3.14, 0.06, 4.2]] },
+  /** Crisp harmonic crystal chime for positive links, incoming DMs, and screen share. */
+  crystal: { attack: 5, decay: 1.25, partials: [[1, 0.62, 0], [2, 0.22, 1.1], [3.01, 0.11, 2.5], [4.5, 0.05, 4.8]] },
+  /** Tight tactile pulse for push-to-talk triggers and crisp micro-feedback. */
+  pulse: { attack: 3, decay: 4.2, partials: [[1, 0.78, 0], [1.5, 0.15, 3.2], [2.4, 0.07, 6.0]] },
 } satisfies Record<string, { attack: number; decay: number; partials: Partial[] }>;
 
 type Timbre = keyof typeof timbres;
 type Note = readonly [delayMs: number, durationMs: number, fromHz: number, toHz: number, strength: number, timbre: Timbre];
 
-// Connection uses pitched phrases, microphone uses tactile sounds, and headphones use a soft sweep.
+// Halka acoustic palette ("Bakır & Cam"): resonant copper chords, crystal intervals, wood clicks, and soft air sweeps.
 const cues = {
-  online: [[0, 136, 294, 294, 0.85, "felt"], [63, 144, 370, 370, 0.69, "felt"], [126, 157, 554, 554, 0.48, "glass"]],
-  offline: [[0, 239, 333, 185, 0.8, "felt"], [24, 176, 249, 139, 0.45, "felt"]],
-  join: [[0, 89, 220, 220, 0.71, "felt"], [102, 150, 440, 440, 0.88, "felt"]],
-  leave: [[0, 71, 389, 346, 0.48, "felt"], [91, 148, 175, 153, 0.94, "wood"]],
-  switchRoom: [[0, 54, 249, 241, 0.46, "wood"], [57, 54, 384, 376, 0.54, "wood"], [122, 111, 315, 302, 0.82, "felt"]],
-  mute: [[0, 155, 208, 147, 1, "wood"]],
-  unmute: [[0, 172, 365, 515, 0.8, "glass"]],
-  deafen: [[0, 222, 319, 146, 1, "air"]],
-  undeafen: [[0, 224, 165, 327, 0.96, "air"], [91, 115, 439, 439, 0.31, "felt"]],
+  online: [[0, 130, 330, 330, 0.72, "copper"], [55, 145, 440, 440, 0.66, "copper"], [115, 165, 659, 659, 0.54, "crystal"]],
+  offline: [[0, 220, 349, 196, 0.82, "copper"], [32, 190, 262, 147, 0.48, "felt"]],
+  join: [[0, 95, 247, 294, 0.7, "copper"], [85, 165, 440, 440, 0.9, "crystal"]],
+  leave: [[0, 82, 392, 330, 0.56, "copper"], [86, 155, 196, 155, 0.92, "wood"]],
+  peerJoin: [[0, 80, 523, 523, 0.62, "crystal"], [68, 125, 659, 659, 0.78, "copper"]],
+  peerLeave: [[0, 85, 440, 392, 0.64, "felt"], [72, 118, 294, 247, 0.76, "wood"]],
+  switchRoom: [[0, 58, 262, 247, 0.48, "wood"], [58, 62, 392, 392, 0.56, "copper"], [118, 115, 523, 523, 0.78, "crystal"]],
+  mute: [[0, 158, 220, 147, 1, "wood"]],
+  unmute: [[0, 172, 370, 554, 0.82, "crystal"]],
+  deafen: [[0, 224, 319, 146, 1, "air"]],
+  undeafen: [[0, 224, 165, 330, 0.94, "air"], [88, 120, 494, 494, 0.38, "crystal"]],
   muteBoth: [[0, 82, 257, 225, 0.64, "wood"], [99, 174, 179, 126, 1, "wood"]],
-  unmuteBoth: [[0, 83, 348, 348, 0.6, "glass"], [64, 103, 440, 440, 0.59, "glass"], [131, 142, 587, 587, 0.72, "glass"]],
-  shareStart: [[0, 106, 440, 440, 0.78, "glass"], [68, 136, 660, 660, 1, "glass"]],
-  shareEnd: [[0, 100, 587, 587, 0.82, "felt"], [63, 137, 330, 330, 1, "felt"]],
+  unmuteBoth: [[0, 83, 348, 348, 0.6, "glass"], [64, 103, 440, 440, 0.59, "copper"], [131, 142, 587, 587, 0.76, "crystal"]],
+  shareStart: [[0, 105, 440, 494, 0.75, "copper"], [68, 145, 659, 659, 1, "crystal"]],
+  shareEnd: [[0, 100, 587, 523, 0.82, "copper"], [66, 138, 330, 294, 0.95, "felt"]],
+  pttOn: [[0, 152, 520, 740, 0.95, "pulse"], [12, 140, 880, 880, 0.35, "crystal"]],
+  pttOff: [[0, 152, 460, 260, 0.95, "pulse"], [10, 142, 220, 180, 0.42, "wood"]],
+  message: [[0, 155, 698, 698, 0.72, "glass"], [38, 125, 932, 932, 0.36, "crystal"]],
+  dmMessage: [[0, 105, 587, 587, 0.74, "copper"], [74, 145, 880, 880, 0.84, "crystal"]],
+  directLink: [[0, 90, 523, 523, 0.55, "glass"], [55, 110, 784, 784, 0.68, "crystal"], [112, 135, 1047, 1047, 0.52, "crystal"]],
+  error: [[0, 75, 185, 165, 0.86, "wood"], [85, 130, 147, 123, 0.95, "wood"]],
 } satisfies Record<string, readonly Note[]>;
 
-type Cue = keyof typeof cues;
+export type Cue = keyof typeof cues;
 
 export function statusCue(before: Status | null, after: Status): Cue | undefined {
   const prev = before?.voice;
@@ -47,7 +61,7 @@ export function statusCue(before: Status | null, after: Status): Cue | undefined
   if (after.online !== (before?.online ?? false)) return after.online ? "online" : "offline";
 }
 
-type Room = Pick<Snapshot, "me" | "voice"> & { spaces: { id: string; members: Pick<MemberView, "id" | "online" | "voice">[] }[] };
+type Room = Pick<Snapshot, "me" | "voice"> & { spaces: { id: string; members: Pick<MemberView, "id" | "online" | "voice" | "conn">[] }[] };
 
 /** Cue for what other people in my voice room did, so the room is audible without looking. */
 export function peerCue(before: Room | null, after: Room): Cue | undefined {
@@ -62,10 +76,10 @@ export function peerCue(before: Room | null, after: Room): Cue | undefined {
   );
   const was = inRoom(before), now = inRoom(after);
   const changes: Cue[] = [];
-  for (const id of was.keys()) if (!now.has(id)) changes.push("leave");
+  for (const id of was.keys()) if (!now.has(id)) changes.push("peerLeave");
   for (const [id, v] of now) {
     const p = was.get(id);
-    if (!p) changes.push("join");
+    if (!p) changes.push("peerJoin");
     else if (p.streaming !== v.streaming) changes.push(v.streaming ? "shareStart" : "shareEnd");
     else {
       const cue = statusCue({ online: true, voice: { ...next, ...p } }, { online: true, voice: { ...next, ...v } });
@@ -73,7 +87,22 @@ export function peerCue(before: Room | null, after: Room): Cue | undefined {
     }
   }
   // one cue per snapshot; a newer cue cuts the previous one anyway
-  return (["leave", "join", "shareStart", "shareEnd"] as const).find((c) => changes.includes(c)) ?? changes[0];
+  return (["peerLeave", "peerJoin", "shareStart", "shareEnd"] as const).find((c) => changes.includes(c)) ?? changes[0];
+}
+
+/** Fires when an active voice-room peer upgrades from Relay to Direct P2P. */
+export function linkUpgradeCue(before: Room | null, after: Room): Cue | undefined {
+  const prev = before?.voice;
+  const next = after.voice;
+  if (!prev || !next || prev.space !== next.space || prev.channel !== next.channel) return;
+  const spPrev = before.spaces.find((s) => s.id === next.space);
+  const spNext = after.spaces.find((s) => s.id === next.space);
+  if (!spPrev || !spNext) return;
+  for (const m of spNext.members) {
+    if (m.id === after.me.id || m.voice?.channel !== next.channel || m.conn !== "direct") continue;
+    const old = spPrev.members.find((x) => x.id === m.id);
+    if (old && old.voice?.channel === next.channel && old.conn === "relay") return "directLink";
+  }
 }
 
 export function cueSamples(cue: Cue, sampleRate: number) {
@@ -103,7 +132,7 @@ export function cueSamples(cue: Cue, sampleRate: number) {
   }
   // Match peak levels so changing timbre or adding notes can't make a cue unexpectedly loud.
   const peak = samples.reduce((max, sample) => Math.max(max, Math.abs(sample)), 0);
-  const gain = 0.072 / peak;
+  const gain = peak > 0 ? 0.072 / peak : 1;
   for (let frame = 0; frame < samples.length; frame++) samples[frame] *= gain;
   return samples;
 }
@@ -113,6 +142,7 @@ const buffers = new Map<Cue, AudioBuffer>();
 let current: { source: AudioBufferSourceNode; gain: GainNode } | undefined;
 let sequence = 0;
 let shareCueUntil = 0;
+let lastMsgCue = 0;
 
 function releaseCue() {
   if (!context || !current) return;
@@ -131,9 +161,13 @@ export function stopStatusSound() {
 
 export async function playStatusSound(cue: Cue) {
   const start = performance.now();
+  if (cue === "message" || cue === "dmMessage") {
+    if (start - lastMsgCue < 450) return;
+    lastMsgCue = start;
+  }
   if (cue === "shareStart" || cue === "shareEnd") {
     shareCueUntil = start + 220;
-  } else if (start < shareCueUntil) {
+  } else if (start < shareCueUntil && cue !== "pttOn" && cue !== "pttOff") {
     return;
   }
   const requested = ++sequence;

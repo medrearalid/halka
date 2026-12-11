@@ -5,6 +5,7 @@ import { useApp } from "@/state/store";
 import { call, on } from "@/ipc";
 import { usesNativeCapture } from "@/media/share";
 import { toggleDeafen, toggleMute } from "@/lib/actions";
+import { playStatusSound } from "@/lib/statusSounds";
 import { RingMark } from "@/components/common";
 import { Onboarding } from "@/components/Onboarding";
 import { Shell } from "@/components/Shell";
@@ -47,6 +48,7 @@ function useGlobalKeys() {
       if (snap?.settings.push_to_talk && snap.voice && e.code === snap.settings.ptt_key && !e.repeat && !typing(e.target) && !capturing()) {
         if (!pttHeld) {
           pttHeld = true;
+          if (useApp.getState().statusSounds) void playStatusSound("pttOn");
           void call("set_ptt", { down: true });
         }
       }
@@ -55,6 +57,7 @@ function useGlobalKeys() {
       const snap = useApp.getState().snap;
       if (pttHeld && e.code === snap?.settings.ptt_key) {
         pttHeld = false;
+        if (useApp.getState().statusSounds) void playStatusSound("pttOff");
         void call("set_ptt", { down: false });
       }
     };
@@ -62,6 +65,7 @@ function useGlobalKeys() {
     const blur = () => {
       if (pttHeld) {
         pttHeld = false;
+        if (useApp.getState().statusSounds) void playStatusSound("pttOff");
         void call("set_ptt", { down: false });
       }
     };

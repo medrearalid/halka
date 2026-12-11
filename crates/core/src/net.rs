@@ -117,7 +117,7 @@ pub(crate) fn spawn_background(i: &Arc<Inner>) {
                 if now < next {
                     continue;
                 }
-                backoff.insert(m, (now + wait, (wait * 2).min(Duration::from_secs(120))));
+                backoff.insert(m, (now + wait, (wait * 2).min(Duration::from_secs(30))));
                 let d = d.clone();
                 tokio::spawn(async move {
                     let _ = dial(&d, m, None).await;
@@ -149,20 +149,40 @@ pub(crate) fn spawn_background(i: &Arc<Inner>) {
                 p.emit(Event::Levels(l));
             }
             if n % 40 == 0 && !p.st.lock().peers.is_empty() {
-                {
+                let stale_conns: Vec<Connection> = {
                     let st = p.st.lock();
                     let dg = bytes::Bytes::copy_from_slice(&my_link(&p, &st).encode());
+                    let mut stale = Vec::new();
                     for peer in st.peers.values() {
                         let _ = peer.conn.send_datagram(dg.clone());
+                        if peer.last_rx.elapsed() > Duration::from_secs(16) {
+                            stale.push(peer.conn.clone());
+                        }
                     }
+                    if let Some(v) = &st.voice
+                        && let Some(e) = &v.engine
+                    {
+                        let congested_relay = st.peers.iter().any(|(id, peer)| {
+                            st.presence.get(&(v.space, *id)).is_some_and(|pr| pr.channel == v.channel)
+                                && matches!(path_info(&peer.conn), (ConnKind::Relay, Some(rtt)) if rtt > 140)
+                        });
+                        e.set_adaptive_bps(if congested_relay { 52_000 } else { 0 });
+                    }
+                    stale
+                };
+                for c in stale_conns {
+                    c.close(0u32.into(), b"idle-stale");
                 }
-                p.emit(Event::Changed); // rtt / path type updates
+                if n % 120 == 0 {
+                    p.emit(Event::Changed); // rtt / path type updates every 6s
+                }
                 if queue_delay_rising(&mut p.st.lock()) {
                     p.emit(Event::StreamCongested);
                 }
             }
             if n % (RESYNC_EVERY.as_millis() as u64 / 50) == 0 {
                 let mut st = p.st.lock();
+                sync_peer_spaces(&p, &mut st);
                 let ids: Vec<Id> = st.peers.keys().copied().collect();
                 for m in ids {
                     send_summaries(&p, &mut st, m);
@@ -261,6 +281,20 @@ fn shared_spaces(i: &Inner, st: &St, m: &Id) -> Vec<Id> {
         .collect()
 }
 
+/// Ensure connected peers' `spaces` sets reflect newly joined/created shared spaces.
+pub(crate) fn sync_peer_spaces(i: &Inner, st: &mut St) {
+    let updates: Vec<(Id, Vec<Id>)> = st
+        .peers
+        .keys()
+        .map(|m| (*m, shared_spaces(i, st, m)))
+        .collect();
+    for (m, shared) in updates {
+        if let Some(p) = st.peers.get_mut(&m) {
+            p.spaces.extend(shared);
+        }
+    }
+}
+
 pub(crate) async fn dial(i: &Arc<Inner>, m: Id, join: Option<wire::JoinReq>) -> Result<()> {
     let spaces = {
         let st = i.st.lock();
@@ -297,12 +331,17 @@ pub(crate) async fn dial(i: &Arc<Inner>, m: Id, join: Option<wire::JoinReq>) -> 
     };
     ensure!(!spaces.is_empty(), "remote shares no space with us");
     if let Some(j) = &join {
-        ensure!(spaces.len() == 1, "join refused");
+        ensure!(!spaces.is_empty(), "join refused");
         // now we know which space the invite opens: file the pending join under it
         // before any of its ops can arrive
         let mut st = i.st.lock();
+        let joined_space = spaces
+            .iter()
+            .find(|s| !st.spaces.contains_key(s))
+            .copied()
+            .unwrap_or(spaces[0]);
         if let Some(p) = st.joins.remove(&j.invite) {
-            st.joins.insert(spaces[0], p);
+            st.joins.insert(joined_space, p);
         }
     }
     let i2 = i.clone();
@@ -354,7 +393,9 @@ async fn accept(
         let mut joining = None;
         if let Some(j) = join {
             let space = check_join(&st, i.active_relay_only, &remote, &j)?;
-            allowed = vec![space];
+            if !allowed.contains(&space) {
+                allowed.push(space);
+            }
             joining = Some(space);
         }
         (allowed, joining)
@@ -475,15 +516,21 @@ async fn run_peer(
     let remote: Id = conn.remote_id().into();
     let dialer = if we_dialed { i.me } else { remote };
     let (tx, rx) = mpsc::channel(SEND_QUEUE);
+    let mut spaces = spaces;
     {
         let mut st = i.st.lock();
-        if let Some(old) = st.peers.get(&remote) {
-            // Two simultaneous connections: keep the one dialed by the smaller id.
-            let keep_old = old.dialer == i.me.min(remote) || joining.is_some();
+        if let Some(old) = st.peers.get_mut(&remote) {
+            // Two simultaneous connections: keep the one dialed by the smaller id,
+            // unless the existing connection is already closed or stale.
+            let stale = old.conn.close_reason().is_some()
+                || old.last_rx.elapsed() > Duration::from_secs(12);
+            let keep_old = !stale && (old.dialer == i.me.min(remote) || joining.is_some());
             if keep_old && old.conn.stable_id() != conn.stable_id() && joining.is_none() {
+                old.spaces.extend(spaces);
                 conn.close(0u32.into(), b"duplicate");
                 return;
             }
+            spaces.extend(old.spaces.iter().copied());
             old.conn.close(0u32.into(), b"replaced");
         }
         st.peers.insert(
@@ -495,6 +542,8 @@ async fn run_peer(
                 joining,
                 dialer,
                 link: None,
+                last_rx: Instant::now(),
+                connected_at: Instant::now(),
             },
         );
         let _ = i.store.put_peer_addr(
@@ -583,11 +632,17 @@ async fn read_loop(
         if matches!(f, Frame::Ops { .. }) {
             ensure!(op_frames.allow(1.0), "op rate limit exceeded");
         }
-        let joining =
-            i.st.lock()
-                .peers
-                .get(&remote)
-                .is_some_and(|p| p.joining.is_some());
+        let joining = {
+            let mut st = i.st.lock();
+            if let Some(p) = st.peers.get_mut(&remote)
+                && p.conn.stable_id() == conn.stable_id()
+            {
+                p.last_rx = Instant::now();
+                p.joining.is_some()
+            } else {
+                false
+            }
+        };
         if joining {
             ensure!(Instant::now() < join_deadline, "join took too long");
             if !matches!(f, Frame::Ops { .. }) {
@@ -1306,6 +1361,7 @@ async fn datagram_loop(i: Arc<Inner>, conn: Connection, remote: Id) {
                 && let Some(p) = i.st.lock().peers.get_mut(&remote)
                 && p.conn.stable_id() == conn.stable_id()
             {
+                p.last_rx = Instant::now();
                 p.link = Some((l, Instant::now()));
             }
             continue;

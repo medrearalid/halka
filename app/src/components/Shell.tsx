@@ -1,8 +1,9 @@
 import { useEffect } from "react";
-import { Hash, Lock, MessageSquare, SlidersHorizontal, UserPlus, Users, Volume2 } from "lucide-react";
+import { Hash, Lock, MessageCircle, MessageSquare, Phone, SlidersHorizontal, UserPlus, Users, Volume2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useApp } from "@/state/store";
-import { has, useSpace } from "@/lib/space";
+import { has, spaceDisplayName, useSpace } from "@/lib/space";
+import { joinVoice } from "@/lib/actions";
 import { cn } from "@/lib/utils";
 import { Sidebar } from "./Sidebar";
 import { ChatView } from "./ChatView";
@@ -15,6 +16,7 @@ import { RelayGate } from "./forms";
 
 export function Shell() {
   const space = useSpace();
+  const meId = useApp((s) => s.snap!.me.id);
   const channelId = useApp((s) => s.channel);
   const membersOpen = useApp((s) => s.membersOpen);
   const voiceChatOpen = useApp((s) => s.voiceChatOpen);
@@ -22,7 +24,9 @@ export function Shell() {
   const relayActive = useApp((s) => s.snap?.active_relay_only ?? false);
   const locked = !!space?.relay_required && !relayActive;
   const channel = locked ? null : (space?.channels.find((c) => c.id === channelId) ?? null);
-  const { setMembersOpen, setVoiceChatOpen, openDialog } = useApp.getState();
+  const dmText = space?.is_dm ? space.channels.find((c) => c.kind === "text") : null;
+  const dmVoice = space?.is_dm ? space.channels.find((c) => c.kind === "voice") : null;
+  const { setMembersOpen, setVoiceChatOpen, openDialog, select } = useApp.getState();
   useEffect(() => {
     if (!membersOpen) return;
     const esc = (e: KeyboardEvent) => e.key === "Escape" && !document.querySelector("[role=dialog]") && setMembersOpen(false);
@@ -37,17 +41,54 @@ export function Shell() {
         <header className={cn("h-11 shrink-0 items-center gap-2 border-b border-line px-3", watchFullscreen ? "hidden" : "flex")}>
           {channel ? (
             <>
-              {channel.kind === "text" ? <Hash className="size-4 text-ink-3" /> : <Volume2 className="size-4 text-ink-3" />}
-              <h1 className="truncate text-[13px] font-semibold tracking-tight">{channel.name}</h1>
+              {space?.is_dm ? (
+                <MessageCircle className="size-4 text-copper" />
+              ) : channel.kind === "text" ? (
+                <Hash className="size-4 text-ink-3" />
+              ) : (
+                <Volume2 className="size-4 text-ink-3" />
+              )}
+              <h1 className="truncate text-[13px] font-semibold tracking-tight">
+                {space?.is_dm ? spaceDisplayName(space, meId) : channel.name}
+              </h1>
+              {space?.is_dm && (
+                <span className="num text-xs text-ink-3">· {space.members.length} kişi</span>
+              )}
               {channel.private_roles && <Lock className="size-3 text-ink-3" aria-label="Özel kanal" />}
-              {channel.kind === "voice" && (
+              {!space?.is_dm && channel.kind === "voice" && (
                 <span className="num text-xs text-ink-3">· {channel.voice.length} kişi</span>
               )}
             </>
           ) : (
             <span className="text-[13px] text-ink-3">Kanal seçilmedi</span>
           )}
-          <div className="ml-auto flex items-center gap-0.5">
+          <div className="ml-auto flex items-center gap-1">
+            {space?.is_dm && dmVoice && dmText && (
+              channel?.kind === "text" ? (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="gap-1.5 text-live hover:bg-live-soft hover:text-live"
+                  onClick={() => {
+                    select(space.id, dmVoice.id);
+                    void joinVoice(space.id, dmVoice.id);
+                  }}
+                >
+                  <Phone className="size-3.5" />
+                  <span>{dmVoice.voice.length > 0 ? `Aramaya katıl (${dmVoice.voice.length})` : "Sesli ara"}</span>
+                </Button>
+              ) : (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="gap-1.5 text-ink-2"
+                  onClick={() => select(space.id, dmText.id)}
+                >
+                  <MessageCircle className="size-3.5" />
+                  <span>Sohbete dön</span>
+                </Button>
+              )
+            )}
             {channel?.kind === "voice" && (
               <>
                 <IconBtn
@@ -65,11 +106,17 @@ export function Shell() {
               </>
             )}
             {has(space, "invite") && (
-              <IconBtn label="Davet et" side="bottom" onClick={() => openDialog("invite")}>
-                <UserPlus />
-              </IconBtn>
+              space?.is_dm ? (
+                <Button variant="ghost" size="sm" className="gap-1.5 text-ink-2" onClick={() => openDialog("invite")}>
+                  <UserPlus className="size-3.5" /> Kişi ekle
+                </Button>
+              ) : (
+                <IconBtn label="Davet et" side="bottom" onClick={() => openDialog("invite")}>
+                  <UserPlus />
+                </IconBtn>
+              )
             )}
-            {space && (
+            {space && !space.is_dm && (
               <Button variant="ghost" size="sm" className="gap-1.5 text-ink-2" onClick={() => openDialog("space-settings")}>
                 <SlidersHorizontal /> Halkayı yönet
               </Button>

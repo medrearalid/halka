@@ -1,4 +1,4 @@
-import { call, errText, type Id } from "@/ipc";
+import { call, errText, type ConnectionMode, type Id } from "@/ipc";
 import { useApp } from "@/state/store";
 
 type Resume = {
@@ -9,17 +9,53 @@ type Resume = {
   join?: string;
 };
 
+/** Apply connection mode (`auto` | `direct_only` | `relay_only`). Relaunches when binding mode changes. */
+export async function setConnectionMode(mode: ConnectionMode, auto = false) {
+  const s = useApp.getState();
+  const snap = s.snap!;
+  const wantRelayOnly = mode === "relay_only";
+  await call("set_settings", {
+    settings: {
+      ...snap.settings,
+      connection_mode: mode,
+      relay_only: wantRelayOnly,
+      relay_auto: wantRelayOnly ? auto : false,
+    },
+  });
+  if (wantRelayOnly !== snap.active_relay_only) {
+    const r: Resume = { space: s.space, channel: s.channel, welcome: s.welcome, voice: snap.voice };
+    await call("restart_app", { resume: JSON.stringify(r) });
+  }
+}
+
 /** Relay-only binds at startup: save it, remember where we are, relaunch.
  *  `auto`: a relay-required space asked for it, so it ends once no such space is left. */
 export async function enableRelay(join?: string, auto = true) {
   const s = useApp.getState();
   const snap = s.snap!;
-  await call("set_settings", { settings: { ...snap.settings, relay_only: true, relay_auto: auto } });
+  await call("set_settings", {
+    settings: { ...snap.settings, connection_mode: "relay_only", relay_only: true, relay_auto: auto },
+  });
   const r: Resume = { space: s.space, channel: s.channel, welcome: s.welcome, voice: snap.voice, join };
   await call("restart_app", { resume: JSON.stringify(r) });
 }
 
-/** Put the user back where enableRelay found them. */
+/** One-click direct connection helper: ensures firewall rule + switches away from relay-only + re-probes. */
+export async function enableDirectConnection() {
+  const s = useApp.getState();
+  const snap = s.snap!;
+  const fw = await call("firewall_status");
+  if (fw.supported && !fw.allowed) {
+    await call("fix_firewall");
+  }
+  if (snap.active_relay_only) {
+    await setConnectionMode("auto", false);
+    return null;
+  }
+  return await call("force_direct_reconnect");
+}
+
+/** Put the user back where enableRelay/setConnectionMode found them. */
 export async function resumeAfterRestart() {
   const app = useApp.getState();
   try {
