@@ -2,6 +2,13 @@
 
 Her sürüm `## <sürüm>` başlığıyla başlar. Maddeler kullanıcıya dönük ve Türkçedir; uygulamadaki "Neler değişti" kartı ve GitHub sürüm sayfası bu dosyadan beslenir.
 
+## 0.1.12
+
+- Ekran yakalamadaki Windows COM çakışması ve hızlı yeniden başlatma sorunları giderildi.
+- Ağaç topolojili P2P yayın aktarımı ve ayarı eklendi: 3 ve üzeri izleyicide yüksek bitrate yayınlar doğrudan bağlı eşler arasında dağıtılıyor.
+- Relay bağlantısı üzerinden ekran yayını başlatma engellendi; doğrudan bağlantıya geçiş ve güven uyarısı eklendi.
+- Windows Güvenlik Duvarı "İzin Ekle" hatası düzeltildi. Kesin Doğrudan modunda eksik ya da relay'deki eşler anında yeniden yoklanıp doğrudan bağlantıya geçiriliyor.
+
 ## 0.1.11
 
 - Uzun süre sessiz kalan biri geri döndüğünde sesi artık kanala girip çıkmadan geliyor.
