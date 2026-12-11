@@ -2,6 +2,16 @@
 
 Her sürüm `## <sürüm>` başlığıyla başlar. Maddeler kullanıcıya dönük ve Türkçedir; uygulamadaki "Neler değişti" kartı ve GitHub sürüm sayfası bu dosyadan beslenir.
 
+## 0.1.11
+
+- Uzun süre sessiz kalan biri geri döndüğünde sesi artık kanala girip çıkmadan geliyor.
+- 3 kişi ve üzeri odalarda birbirini göremeyen ya da duyamayan eşler kendiliğinden yeniden bağlanıyor.
+- Özel sohbetler eklendi: tek kişiyle ya da grupla konuşabilir, sohbete sonradan kişi ekleyebilirsin.
+- Ses kalitesi seçilebiliyor (48, 72 ve 112 kbps); daha net yeniden örnekleme, ayarlanabilir gürültü bastırma, otomatik kazanç ve mikrofon kazancı, kendini dinleme testi var.
+- Bağlantı modu seçilebiliyor: otomatik, yalnızca doğrudan ya da yalnızca relay. Relay'e neden düşüldüğü yazıyor, Windows Güvenlik Duvarı izni tek tuşla veriliyor.
+- Karşılama ekranı, kenar çubuğu ve ses sahnesi baştan tasarlandı; odadakiler kenar çubuğunda görünüyor.
+- Yeni bildirim sesleri: mesaj, özel mesaj, bas-konuş, doğrudan bağlantıya geçiş ve hata.
+
 ## 0.1.10
 
 - Ses odasında herkesin kendi pingi ve bağlantısının doğrudan mı relay mi olduğu ayrı ayrı görünüyor; senin koltuğunda da kendi pingin var.
