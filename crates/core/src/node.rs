@@ -103,6 +103,12 @@ pub(crate) struct St {
     /// Files being downloaded, and the request per (source, hash).
     pub fetching: BTreeSet<Id>,
     pub downloads: HashMap<(Id, Id), crate::files::Download>,
+    /// Blocking/friends/channel hygiene
+    pub friends: HashMap<Id, crate::store::StoredFriend>,
+    pub blocked: HashMap<Id, crate::store::StoredBlocked>,
+    pub left_channels: BTreeSet<(Id, Id)>,
+    pub cutoffs: HashMap<(Id, Id), u64>,
+    pub pending_dm_invites: HashMap<(Id, Id), (String, String)>,
     /// Upload slots per peer.
     pub serving: HashMap<Id, Arc<tokio::sync::Semaphore>>,
 }
@@ -170,6 +176,11 @@ impl Node {
             .and_then(|b| String::from_utf8(b).ok())
             .unwrap_or_default();
         let profiles = store.load_profiles()?;
+        let friends = store.load_friends()?;
+        let blocked = store.load_blocked()?;
+        let left_channels = store.load_left_channels()?;
+        let cutoffs = store.load_cutoffs()?;
+        let pending_dm_invites = store.load_pending_dm_invites()?;
 
         let mut spaces = BTreeMap::new();
         for (sid, ops) in store.load_spaces()? {
@@ -237,6 +248,11 @@ impl Node {
                 staged: HashMap::new(),
                 fetching: BTreeSet::new(),
                 downloads: HashMap::new(),
+                friends,
+                blocked,
+                left_channels,
+                cutoffs,
+                pending_dm_invites,
                 serving: HashMap::new(),
             }),
             voice_targets: RwLock::new(Vec::new()),
@@ -247,6 +263,13 @@ impl Node {
             ),
             expiry_wake: Arc::new(tokio::sync::Notify::new()),
         });
+        {
+            let mut st = inner.st.lock();
+            if !st.name.trim().is_empty() {
+                let n = st.name.clone();
+                publish_name(&inner, &mut st, &n);
+            }
+        }
         crate::net::spawn_background(&inner);
         spawn_expiry(&inner);
         Ok((Node(inner), rx))
@@ -284,13 +307,15 @@ impl Node {
             .map(|log| space_view(i, &st, log))
             .collect();
         let mut profiles = HashMap::new();
-        for id in std::iter::once(i.me).chain(
-            spaces.iter().flat_map(|space| space.members.iter().map(|m| m.id)),
-        ) {
+        for id in std::iter::once(i.me)
+            .chain(spaces.iter().flat_map(|space| space.members.iter().map(|m| m.id)))
+            .chain(st.friends.keys().copied())
+        {
             if let Some(profile) = st.profiles.get(&id) {
                 profiles.entry(id).or_insert_with(|| profile.view());
             }
         }
+        let (friends, blocked) = crate::social::friend_views(i, &st);
         let stream_routes: HashMap<Id, Option<Id>> = st
             .watching
             .keys()
@@ -308,8 +333,11 @@ impl Node {
                 id: i.me,
                 name: st.name.clone(),
                 code: api::safety_code(&i.me),
+                friend_code: crate::social::friend_code(i.me, i.active_relay_only),
             },
             spaces,
+            friends,
+            blocked,
             settings: st.settings.clone(),
             voice: st.voice.as_ref().map(|v| api::MyVoice {
                 space: v.space,
@@ -471,7 +499,18 @@ impl Node {
         let i = &self.0;
         let mut st = i.st.lock();
         let log = st.spaces.get(&space).context("halka yok")?;
-        ensure!(log.state.owner != i.me, "kurucu halkadan ayrılamaz");
+        if log.state.owner == i.me {
+            ensure!(log.state.is_dm, "kurucu halkadan ayrılamaz");
+            if let Some(next_owner) = log.state.members.keys().find(|&&m| m != i.me).copied() {
+                author(i, &mut st, space, OpBody::TransferOwner { to: next_owner })?;
+            } else {
+                author(i, &mut st, space, OpBody::DeleteSpace)?;
+                lose_space_locked(i, &mut st, space);
+                drop(st);
+                i.emit(Event::Changed);
+                return Ok(());
+            }
+        }
         author(i, &mut st, space, OpBody::Leave)?;
         if st.voice.as_ref().is_some_and(|v| v.space == space) {
             leave_voice_locked(i, &mut st);
@@ -482,13 +521,32 @@ impl Node {
         Ok(())
     }
 
+    pub fn transfer_owner(&self, space: Id, to: Id) -> Result<()> {
+        self.op(space, OpBody::TransferOwner { to }).map(|_| ())
+    }
+
     /// Generic control-op command (rename, channels, roles, members, invites).
     pub fn op(&self, space: Id, body: OpBody) -> Result<Id> {
         let i = &self.0;
+        let del_channel = match &body {
+            OpBody::DeleteChannel { channel } => Some(*channel),
+            _ => None,
+        };
         let mut st = i.st.lock();
         let id = author(i, &mut st, space, body)?;
+        if let Some(ch) = del_channel {
+            st.left_channels.remove(&(space, ch));
+            let _ = i.store.set_channel_left(&space, &ch, false);
+            st.cutoffs.remove(&(space, ch));
+        }
         crate::net::enforce_access(i, &mut st);
         drop(st);
+        if let Some(ch) = del_channel
+            && let Ok(removed) = i.store.clear_channel(&space, &ch)
+            && !removed.is_empty()
+        {
+            i.emit(Event::Removed(removed));
+        }
         i.emit(Event::Changed);
         Ok(id)
     }
@@ -668,6 +726,9 @@ impl Node {
         ensure!(c.kind == ChannelKind::Voice, "bu bir sesli oda değil");
         ensure!(log.state.can_view(&i.me, &channel), "bu odaya giremezsin");
         let can_speak = log.state.can_in(&i.me, &channel, Perms::SPEAK);
+        if st.left_channels.remove(&(space, channel)) {
+            let _ = i.store.set_channel_left(&space, &channel, false);
+        }
         leave_voice_locked(i, &mut st);
         st.mic_test = None;
         let weak: Weak<Inner> = Arc::downgrade(&self.0);
@@ -1061,6 +1122,10 @@ impl Node {
     pub fn watch(&self, member: Id, sink: StreamSink) -> Result<()> {
         let i = &self.0;
         let mut st = i.st.lock();
+        ensure!(
+            !crate::social::is_blocked(&st, &member),
+            "engellenen kullanıcının yayını izlenemez"
+        );
         let v = st.voice.as_ref().context("önce sesli odaya katıl")?;
         let p = st
             .presence
@@ -1157,7 +1222,7 @@ async fn bind(
 ) -> Result<Endpoint> {
     let mut b = Endpoint::builder(presets::N0)
         .secret_key(key.clone())
-        .alpns(vec![wire::ALPN.to_vec()])
+        .alpns(vec![wire::ALPN.to_vec(), wire::SOCIAL_ALPN.to_vec()])
         .address_lookup(lookup.clone());
     let relays: Vec<iroh::RelayUrl> = settings
         .relays
@@ -1197,9 +1262,19 @@ pub(crate) fn voice_opts(s: &Settings) -> VoiceOptions {
 
 pub(crate) fn publish_name(i: &Inner, st: &mut St, name: &str) {
     st.name = name.to_string();
-    let spaces: Vec<_> = st.spaces.iter().filter_map(|(&id, space)| {
-        space.state.members.get(&i.me).filter(|m| m.name != name).map(|_| id)
-    }).collect();
+    let spaces: Vec<_> = st
+        .spaces
+        .iter()
+        .filter(|(_, space)| !space.state.locked(i.active_relay_only))
+        .filter_map(|(&id, space)| {
+            space
+                .state
+                .members
+                .get(&i.me)
+                .filter(|m| m.name != name)
+                .map(|_| id)
+        })
+        .collect();
     for space in spaces {
         let _ = author(i, st, space, OpBody::SetName { name: name.into() });
     }
@@ -1324,6 +1399,9 @@ pub(crate) fn tomb_key(space: &Id) -> String {
 pub(crate) fn drop_space_locked(i: &Inner, st: &mut St, space: Id) {
     st.spaces.remove(&space);
     st.presence.retain(|(s, _), _| *s != space);
+    st.left_channels.retain(|(s, _)| *s != space);
+    st.cutoffs.retain(|(s, _), _| *s != space);
+    st.pending_dm_invites.retain(|(_, s), _| *s != space);
     let _ = i.store.delete_space(&space);
     crate::net::enforce_access(i, st);
 }
@@ -1416,6 +1494,7 @@ fn space_view(i: &Inner, st: &St, log: &SpaceLog) -> api::SpaceView {
             } else {
                 (vec![], vec![])
             };
+            let left = st.left_channels.contains(&(s.id, *cid));
             api::ChannelView {
                 id: *cid,
                 name: c.name.clone(),
@@ -1426,8 +1505,13 @@ fn space_view(i: &Inner, st: &St, log: &SpaceLog) -> api::SpaceView {
                     .map(|r| r.iter().copied().collect()),
                 voice,
                 streams,
-                unread: i.store.unread(&s.id, cid, &me).unwrap_or(0),
+                unread: if left {
+                    0
+                } else {
+                    i.store.unread(&s.id, cid, &me).unwrap_or(0)
+                },
                 ttl_ms: c.ttl_ms,
+                left,
             }
         })
         .collect();

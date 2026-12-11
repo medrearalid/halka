@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState, type ChangeEvent, type ReactNode } from "react";
-import { Copy, Pencil, ShieldCheck, Wifi } from "lucide-react";
+import { Ban, Copy, MessageCircle, Pencil, Phone, ShieldCheck, UserCheck, UserMinus, UserPlus, UserX, Wifi } from "lucide-react";
 import { call, type Id, type Me, type ProfileView } from "@/ipc";
-import { copy } from "@/lib/actions";
+import { acceptFriend, blockUser, copy, joinVoice, openDmWith, removeFriend, sendFriendRequest, unblockUser } from "@/lib/actions";
 import { relayReasonText } from "@/lib/link";
 import { DEFAULT_ORB, encodePhoto, MAX_BIO, preparePhoto, profileColor } from "@/lib/profile";
-import { memberOf } from "@/lib/space";
+import { memberOf, shortId } from "@/lib/space";
 import { cn } from "@/lib/utils";
 import { useApp } from "@/state/store";
 import { Button } from "@/components/ui/button";
@@ -21,16 +21,25 @@ export function ProfilePanel({ member, space, compact = false, children }: {
 }) {
   const me = useApp((s) => s.snap!.me);
   const online = useApp((s) => s.snap!.online);
-  const context = useApp((s) => s.snap!.spaces.find((item) => item.id === space));
+  const spaces = useApp((s) => s.snap!.spaces);
+  const friend = useApp((s) => s.snap!.friends.find((f) => f.id === member));
+  const blocked = useApp((s) => s.snap!.blocked.find((b) => b.id === member));
+  const context = spaces.find((item) => item.id === space);
   const profile = useApp((s) => s.snap!.profiles[member]);
   const [editing, setEditing] = useState(false);
   const editButton = useRef<HTMLButtonElement>(null);
   const self = me.id === member;
   const peer = memberOf(context, member);
-  const person = self ? me : peer;
+  const remote = peer ?? (friend
+    ? { id: friend.id, name: friend.name, code: friend.code, online: friend.online, conn: friend.conn, rtt_ms: friend.rtt_ms, relay_reason: friend.relay_reason }
+    : blocked
+      ? { id: blocked.id, name: blocked.name, code: blocked.code, online: false, conn: "none" as const, rtt_ms: null, relay_reason: null }
+      : undefined);
+  const person = self ? me : remote;
   const Title = compact ? "h2" : DialogTitle;
   if (!person) return <Title className="p-6 text-sm">Profil artık görünmüyor</Title>;
 
+  const mutualSpaces = !self ? spaces.filter((s) => !s.is_dm && s.members.some((m) => m.id === member)) : [];
   const roles = context?.roles.filter((role) => peer?.roles.includes(role.id)) ?? [];
   return (
     <div className={cn(
@@ -50,8 +59,10 @@ export function ProfilePanel({ member, space, compact = false, children }: {
               {self && <p className="mb-1 text-xs text-ink-3">Profilim</p>}
               <Title className={cn("leading-tight font-semibold wrap-anywhere", compact ? "text-base" : "pr-4 text-[20px]")}>{person.name}</Title>
               <p className="mt-1 flex items-center gap-1.5 text-xs text-ink-2">
-                <span aria-hidden className={`size-1.5 rounded-full ${(self ? online : peer?.online) ? "bg-live" : "bg-ink-3"}`} />
-                {(self ? online : peer?.online) ? "Çevrimiçi" : "Çevrimdışı"}
+                <span aria-hidden className={`size-1.5 rounded-full ${(self ? online : remote?.online) ? "bg-live" : "bg-ink-3"}`} />
+                {(self ? online : remote?.online) ? "Çevrimiçi" : "Çevrimdışı"}
+                {friend?.status === "accepted" && <span className="rounded bg-live-soft px-1.5 py-px text-[10px] font-medium text-live">Arkadaş</span>}
+                {blocked && <span className="rounded bg-danger-soft px-1.5 py-px text-[10px] font-medium text-danger">Engelli</span>}
               </p>
             </div>
             {self && (
@@ -61,10 +72,69 @@ export function ProfilePanel({ member, space, compact = false, children }: {
             )}
           </div>
           <div className={compact ? "space-y-3 px-4 py-3" : "space-y-4 px-6 py-4"}>
-            {profile?.bio && (
+            {!self && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {!blocked && (
+                  <>
+                    <Button size="sm" variant="default" onClick={() => void openDmWith(member)}>
+                      <MessageCircle className="size-3.5" /> Mesaj at
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => {
+                        void openDmWith(member).then((dmId) => {
+                          if (!dmId) return;
+                          const dm = useApp.getState().snap?.spaces.find((x) => x.id === dmId);
+                          const voice = dm?.channels.find((c) => c.kind === "voice");
+                          if (voice) void joinVoice(dmId, voice.id);
+                        });
+                      }}
+                    >
+                      <Phone className="size-3.5" /> Sesli ara
+                    </Button>
+                  </>
+                )}
+                {!blocked && !friend && (
+                  <Button size="sm" variant="outline" onClick={() => void sendFriendRequest(member)}>
+                    <UserPlus className="size-3.5" /> Arkadaş ekle
+                  </Button>
+                )}
+                {!blocked && friend?.status === "pending_in" && (
+                  <>
+                    <Button size="sm" variant="secondary" onClick={() => void acceptFriend(member)}>
+                      <UserCheck className="size-3.5 text-live" /> Kabul et
+                    </Button>
+                    <Button size="sm" variant="ghost" onClick={() => void removeFriend(member, "İstek reddedildi")}>
+                      <UserX className="size-3.5" /> Reddet
+                    </Button>
+                  </>
+                )}
+                {!blocked && friend?.status === "pending_out" && (
+                  <Button size="sm" variant="ghost" onClick={() => void removeFriend(member, "İstek iptal edildi")}>
+                    <UserMinus className="size-3.5" /> İsteği iptal et
+                  </Button>
+                )}
+                {!blocked && friend?.status === "accepted" && (
+                  <Button size="sm" variant="ghost" onClick={() => void removeFriend(member)}>
+                    <UserMinus className="size-3.5" /> Arkadaşlıktan çıkar
+                  </Button>
+                )}
+                {blocked ? (
+                  <Button size="sm" variant="secondary" onClick={() => void unblockUser(member)}>
+                    <ShieldCheck className="size-3.5 text-live" /> Engeli kaldır
+                  </Button>
+                ) : (
+                  <Button size="sm" variant="ghost" className="text-danger hover:bg-danger-soft hover:text-danger" onClick={() => void blockUser(member, person.name)}>
+                    <Ban className="size-3.5" /> Engelle
+                  </Button>
+                )}
+              </div>
+            )}
+            {(profile?.bio || friend?.bio) && (
               <section>
                 <h2 className="mb-1 text-xs font-semibold">Hakkında</h2>
-                <p data-selectable className="text-sm leading-relaxed wrap-anywhere whitespace-pre-wrap text-ink-2">{profile.bio}</p>
+                <p data-selectable className="text-sm leading-relaxed wrap-anywhere whitespace-pre-wrap text-ink-2">{profile?.bio || friend?.bio}</p>
               </section>
             )}
             {(roles.length > 0 || peer?.is_owner) && (
@@ -81,18 +151,38 @@ export function ProfilePanel({ member, space, compact = false, children }: {
                 </ul>
               </section>
             )}
-            {!self && peer && peer.online && (
+            {!self && mutualSpaces.length > 0 && (
+              <section>
+                <h2 className="mb-1.5 text-xs font-semibold">Ortak halkalar ({mutualSpaces.length})</h2>
+                <div className="flex flex-wrap gap-1">
+                  {mutualSpaces.map((sp) => (
+                    <button
+                      key={sp.id}
+                      type="button"
+                      onClick={() => {
+                        useApp.getState().closeDialog();
+                        useApp.getState().select(sp.id);
+                      }}
+                      className="rounded-md border border-line bg-paper-0 px-2 py-0.5 text-xs text-ink-2 hover:border-copper/60 hover:text-ink-1"
+                    >
+                      {sp.name}
+                    </button>
+                  ))}
+                </div>
+              </section>
+            )}
+            {!self && remote && remote.online && (
               <section className="rounded-md border border-line bg-paper-0/70 p-2.5 text-xs">
                 <div className="flex items-center justify-between gap-2">
                   <span className="flex items-center gap-1.5 font-medium text-ink-1">
-                    <Wifi className={cn("size-3.5", peer.conn === "direct" ? "text-live" : "text-warn")} />
-                    {peer.conn === "direct" ? "Doğrudan P2P Bağlantı" : "Relay Üzerinden Bağlı"}
+                    <Wifi className={cn("size-3.5", remote.conn === "direct" ? "text-live" : "text-warn")} />
+                    {remote.conn === "direct" ? "Doğrudan P2P Bağlantı" : "Relay Üzerinden Bağlı"}
                   </span>
-                  {peer.rtt_ms !== null && <span className="num font-mono text-[11px] text-ink-3">{peer.rtt_ms} ms</span>}
+                  {remote.rtt_ms !== null && <span className="num font-mono text-[11px] text-ink-3">{remote.rtt_ms} ms</span>}
                 </div>
-                {peer.conn === "relay" && (
+                {remote.conn === "relay" && (
                   <div className="mt-1 flex items-center justify-between gap-2">
-                    <span className="text-[11px] text-ink-3">{relayReasonText(peer.relay_reason) ?? "Doğrudan bağlantı kurulamadı"}</span>
+                    <span className="text-[11px] text-ink-3">{relayReasonText(remote.relay_reason) ?? "Doğrudan bağlantı kurulamadı"}</span>
                     <button
                       type="button"
                       onClick={() => useApp.getState().openDialog("app-settings", "privacy")}
@@ -105,15 +195,28 @@ export function ProfilePanel({ member, space, compact = false, children }: {
               </section>
             )}
             <details>
-              <summary className="w-fit cursor-pointer rounded text-xs font-medium text-ink-2">Güvenlik kodu</summary>
-              <div className="mt-2 flex flex-wrap items-center gap-2">
-                <ShieldCheck aria-hidden className="size-4 text-ink-3" />
-                <code data-selectable className="font-mono tracking-wide">{person.code}</code>
-                <Button size="sm" variant="ghost" onClick={() => void copy(person.code, "Güvenlik kodu kopyalandı")}>
-                  <Copy /> Kopyala
-                </Button>
+              <summary className="w-fit cursor-pointer rounded text-xs font-medium text-ink-2">Güvenlik ve arkadaşlık kodları</summary>
+              <div className="mt-2 space-y-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <ShieldCheck aria-hidden className="size-4 text-ink-3" />
+                  <code data-selectable className="font-mono tracking-wide">{person.code}</code>
+                  <Button size="sm" variant="ghost" onClick={() => void copy(person.code, "Güvenlik kodu kopyalandı")}>
+                    <Copy /> Kopyala
+                  </Button>
+                </div>
+                {self && me.friend_code && (
+                  <div className="flex flex-wrap items-center gap-2 rounded border border-line bg-paper-0 px-2.5 py-1.5">
+                    <span className="text-[11px] text-ink-3">Arkadaş Kodu:</span>
+                    <code data-selectable className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-1">{me.friend_code}</code>
+                    <Button size="xs" variant="secondary" onClick={() => void copy(me.friend_code, "Arkadaş kodun kopyalandı")}>
+                      <Copy className="size-3" /> Kopyala
+                    </Button>
+                  </div>
+                )}
+                <div className="text-[11px] text-ink-3">
+                  Kimlik: <code className="font-mono">{shortId(member)}</code> · Eşleşmeyi doğrulamak için kodu karşılaştır.
+                </div>
               </div>
-              <p className="mt-1 text-xs text-ink-3">Kimliği doğrulamak için kodu karşılaştır.</p>
             </details>
             {children}
           </div>
@@ -123,13 +226,15 @@ export function ProfilePanel({ member, space, compact = false, children }: {
   );
 }
 
-function ProfileEditor({ me, profile, compact, onDone }: {
+export function ProfileEditor({ me, profile, compact = false, inline = false, allowCancel = true, onDone }: {
   me: Me;
   profile?: ProfileView;
-  compact: boolean;
+  compact?: boolean;
+  inline?: boolean;
+  allowCancel?: boolean;
   onDone: () => void;
 }) {
-  const [name, setName] = useState(me.name);
+  const [name, setName] = useState(me.name === "Anonim" ? "" : me.name);
   const [bio, setBio] = useState(profile?.bio ?? "");
   const [color, setColor] = useState(profile?.orb_color ?? DEFAULT_ORB);
   const [photo, setPhoto] = useState<Blob | null>();
@@ -166,11 +271,11 @@ function ProfileEditor({ me, profile, compact, onDone }: {
     }
   }
 
-  const dirty = name.trim() !== me.name || bio.trim() !== (profile?.bio ?? "") || color !== (profile?.orb_color ?? DEFAULT_ORB) || photo !== undefined;
+  const dirty = (name.trim() !== me.name && !!name.trim()) || bio.trim() !== (profile?.bio ?? "") || color !== (profile?.orb_color ?? DEFAULT_ORB) || photo !== undefined;
   const hasPhoto = photo === undefined ? !!profile?.photo : !!photo;
-  const Title = compact ? "h2" : DialogTitle;
+  const Title = inline || compact ? "h2" : DialogTitle;
   return (
-    <form className="space-y-4 p-6" onSubmit={(event) => {
+    <form className={cn("space-y-4", inline ? "p-1" : "p-6")} onSubmit={(event) => {
       event.preventDefault();
       if (dirty && name.trim() && !photoBusy) void save.run();
     }}>
@@ -222,7 +327,7 @@ function ProfileEditor({ me, profile, compact, onDone }: {
       </fieldset>
       {save.error && <p role="alert" className="text-xs text-danger">{save.error}</p>}
       <div className="flex justify-end gap-2">
-        <Button type="button" variant="ghost" disabled={save.busy} onClick={onDone}>Vazgeç</Button>
+        {allowCancel && <Button type="button" variant="ghost" disabled={save.busy} onClick={onDone}>Vazgeç</Button>}
         <Button type="submit" disabled={!dirty || !name.trim() || photoBusy || save.busy} aria-busy={save.busy}>Kaydet</Button>
       </div>
     </form>

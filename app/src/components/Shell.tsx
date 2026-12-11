@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { Hash, Lock, MessageCircle, MessageSquare, Phone, SlidersHorizontal, UserPlus, Users, Volume2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { ContextMenu, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { useApp } from "@/state/store";
 import { has, spaceDisplayName, useSpace } from "@/lib/space";
 import { joinVoice } from "@/lib/actions";
@@ -9,6 +10,7 @@ import { Sidebar } from "./Sidebar";
 import { ChatView } from "./ChatView";
 import { VoiceRoom } from "./VoiceRoom";
 import { MembersPanel } from "./MembersPanel";
+import { ChannelContextMenuContent, SpaceContextMenuContent } from "./ContextMenus";
 import { OrbStage } from "./OrbLayer";
 import { VoiceDock } from "./VoiceDock";
 import { Empty, IconBtn, RingMark } from "./common";
@@ -39,26 +41,31 @@ export function Shell() {
       {!watchFullscreen && <Sidebar />}
       <div className="relative flex min-w-0 flex-1 flex-col">
         <header className={cn("h-11 shrink-0 items-center gap-2 border-b border-line px-3", watchFullscreen ? "hidden" : "flex")}>
-          {channel ? (
-            <>
-              {space?.is_dm ? (
-                <MessageCircle className="size-4 text-copper" />
-              ) : channel.kind === "text" ? (
-                <Hash className="size-4 text-ink-3" />
-              ) : (
-                <Volume2 className="size-4 text-ink-3" />
-              )}
-              <h1 className="truncate text-[13px] font-semibold tracking-tight">
-                {space?.is_dm ? spaceDisplayName(space, meId) : channel.name}
-              </h1>
-              {space?.is_dm && (
-                <span className="num text-xs text-ink-3">· {space.members.length} kişi</span>
-              )}
-              {channel.private_roles && <Lock className="size-3 text-ink-3" aria-label="Özel kanal" />}
-              {!space?.is_dm && channel.kind === "voice" && (
-                <span className="num text-xs text-ink-3">· {channel.voice.length} kişi</span>
-              )}
-            </>
+          {space && channel ? (
+            <ContextMenu>
+              <ContextMenuTrigger asChild>
+                <div className="flex min-w-0 items-center gap-2 rounded-md py-1 pr-2">
+                  {space.is_dm ? (
+                    <MessageCircle className="size-4 shrink-0 text-copper" />
+                  ) : channel.kind === "text" ? (
+                    <Hash className="size-4 shrink-0 text-ink-3" />
+                  ) : (
+                    <Volume2 className="size-4 shrink-0 text-ink-3" />
+                  )}
+                  <h1 className="truncate text-[13px] font-semibold tracking-tight">
+                    {space.is_dm ? spaceDisplayName(space, meId) : channel.name}
+                  </h1>
+                  {space.is_dm && (
+                    <span className="num text-xs text-ink-3">· {space.members.length} kişi</span>
+                  )}
+                  {channel.private_roles && <Lock className="size-3 text-ink-3" aria-label="Özel kanal" />}
+                  {!space.is_dm && channel.kind === "voice" && (
+                    <span className="num text-xs text-ink-3">· {channel.voice.length} kişi</span>
+                  )}
+                </div>
+              </ContextMenuTrigger>
+              {space.is_dm ? <SpaceContextMenuContent space={space} /> : <ChannelContextMenuContent space={space} channel={channel} />}
+            </ContextMenu>
           ) : (
             <span className="text-[13px] text-ink-3">Kanal seçilmedi</span>
           )}

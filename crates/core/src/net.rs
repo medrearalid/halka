@@ -88,13 +88,14 @@ pub(crate) fn spawn_background(i: &Arc<Inner>) {
     let d = i.clone();
     tokio::spawn(async move {
         let mut backoff: HashMap<Id, (Instant, Duration)> = HashMap::new();
+        let mut social_backoff: HashMap<Id, (Instant, Duration)> = HashMap::new();
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         loop {
             tick.tick().await;
             if d.ep.is_closed() {
                 return; // releases Inner (and the database) after shutdown
             }
-            let targets: Vec<Id> = {
+            let (targets, pending_friends, pending_dms): (Vec<Id>, Vec<Id>, Vec<Id>) = {
                 let st = d.st.lock();
                 let mut t = BTreeSet::new();
                 for log in st.spaces.values().filter(|l| !l.state.locked(d.active_relay_only)) {
@@ -106,7 +107,33 @@ pub(crate) fn spawn_background(i: &Arc<Inner>) {
                             .copied(),
                     );
                 }
-                t.into_iter().collect()
+                for (id, f) in &st.friends {
+                    if *id != d.me
+                        && !st.peers.contains_key(id)
+                        && f.status == crate::store::FriendStatus::Accepted
+                        && !crate::social::is_blocked(&st, id)
+                        && (!f.relay || d.active_relay_only)
+                    {
+                        t.insert(*id);
+                    }
+                }
+                let pf: Vec<Id> = st
+                    .friends
+                    .iter()
+                    .filter(|(id, f)| {
+                        f.status == crate::store::FriendStatus::PendingOut
+                            && !crate::social::is_blocked(&st, id)
+                            && (!f.relay || d.active_relay_only)
+                    })
+                    .map(|(id, _)| *id)
+                    .collect();
+                let mut dm_peers = BTreeSet::new();
+                for (peer, _) in st.pending_dm_invites.keys() {
+                    if !crate::social::is_blocked(&st, peer) {
+                        dm_peers.insert(*peer);
+                    }
+                }
+                (t.into_iter().collect(), pf, dm_peers.into_iter().collect())
             };
             let now = Instant::now();
             for m in targets {
@@ -123,7 +150,42 @@ pub(crate) fn spawn_background(i: &Arc<Inner>) {
                     let _ = dial(&d, m, None).await;
                 });
             }
-            backoff.retain(|m, _| !d.st.lock().peers.contains_key(m));
+            for m in pending_friends {
+                let (next, wait) = social_backoff
+                    .get(&m)
+                    .copied()
+                    .unwrap_or((now, Duration::from_secs(5)));
+                if now < next {
+                    continue;
+                }
+                social_backoff.insert(m, (now + wait, (wait * 2).min(Duration::from_secs(45))));
+                let d = d.clone();
+                tokio::spawn(async move {
+                    crate::social::dispatch_friend_request(d, m).await;
+                });
+            }
+            for m in pending_dms {
+                let (next, wait) = social_backoff
+                    .get(&m)
+                    .copied()
+                    .unwrap_or((now, Duration::from_secs(4)));
+                if now < next {
+                    continue;
+                }
+                social_backoff.insert(m, (now + wait, (wait * 2).min(Duration::from_secs(30))));
+                let st = d.st.lock();
+                crate::social::deliver_pending_dm_invites_locked(&d, &st, m);
+            }
+            {
+                let st = d.st.lock();
+                backoff.retain(|m, _| !st.peers.contains_key(m));
+                social_backoff.retain(|m, _| {
+                    st.friends
+                        .get(m)
+                        .is_some_and(|f| f.status == crate::store::FriendStatus::PendingOut)
+                        || st.pending_dm_invites.keys().any(|(p, _)| p == m)
+                });
+            }
         }
     });
     // periodic: resync, voice levels, connection-quality refresh
@@ -231,6 +293,16 @@ pub(crate) async fn dial_missing_and_reprobe(i: &Arc<Inner>) {
                     .filter(|m| **m != i.me && !st.peers.contains_key(m))
                     .copied(),
             );
+        }
+        for (id, f) in &st.friends {
+            if *id != i.me
+                && !st.peers.contains_key(id)
+                && f.status == crate::store::FriendStatus::Accepted
+                && !crate::social::is_blocked(&st, id)
+                && (!f.relay || i.active_relay_only)
+            {
+                t.insert(*id);
+            }
         }
         t.into_iter().collect()
     };
@@ -392,7 +464,7 @@ pub(crate) fn sync_peer_spaces(i: &Inner, st: &mut St) {
 }
 
 pub(crate) async fn dial(i: &Arc<Inner>, m: Id, join: Option<wire::JoinReq>) -> Result<()> {
-    let spaces = {
+    let (spaces, friend_ok) = {
         let st = i.st.lock();
         if st
             .peers
@@ -402,7 +474,10 @@ pub(crate) async fn dial(i: &Arc<Inner>, m: Id, join: Option<wire::JoinReq>) -> 
         {
             return Ok(());
         }
-        shared_spaces(i, &st, &m)
+        (
+            shared_spaces(i, &st, &m),
+            crate::social::is_accepted_friend(&st, &m),
+        )
     };
     let conn = tokio::time::timeout(Duration::from_secs(15), i.ep.connect(m.key()?, wire::ALPN))
         .await
@@ -430,7 +505,7 @@ pub(crate) async fn dial(i: &Arc<Inner>, m: Id, join: Option<wire::JoinReq>) -> 
             _ => bail!("no welcome"),
         }
     };
-    ensure!(!spaces.is_empty(), "remote shares no space with us");
+    ensure!(!spaces.is_empty() || friend_ok, "remote shares no space with us");
     if let Some(j) = &join {
         ensure!(!spaces.is_empty(), "join refused");
         // now we know which space the invite opens: file the pending join under it
@@ -467,6 +542,10 @@ async fn accept(
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<()> {
     let conn = tokio::time::timeout(Duration::from_secs(10), inc).await??;
+    if conn.alpn() == wire::SOCIAL_ALPN {
+        drop(permit);
+        return crate::social::accept_social(i, conn).await;
+    }
     let remote: Id = conn.remote_id().into();
     ensure!(remote != i.me, "self");
     let (mut send, mut recv) =
@@ -479,7 +558,7 @@ async fn accept(
     let Some(Frame::Hello { spaces, join }) = hello else {
         bail!("expected hello")
     };
-    let (allowed, joining) = {
+    let (allowed, joining, friend_ok) = {
         let st = i.st.lock();
         let mut allowed: Vec<Id> = spaces
             .iter()
@@ -493,15 +572,17 @@ async fn accept(
         allowed.truncate(256);
         let mut joining = None;
         if let Some(j) = join {
+            ensure!(!crate::social::is_blocked(&st, &remote), "blocked");
             let space = check_join(&st, i.active_relay_only, &remote, &j)?;
             if !allowed.contains(&space) {
                 allowed.push(space);
             }
             joining = Some(space);
         }
-        (allowed, joining)
+        let friend_ok = crate::social::is_accepted_friend(&st, &remote);
+        (allowed, joining, friend_ok)
     };
-    if allowed.is_empty() {
+    if allowed.is_empty() && !friend_ok {
         // An ex-member who missed their removal gets the proof, so they stop retrying.
         let proof = {
             let st = i.st.lock();
@@ -660,6 +741,20 @@ async fn run_peer(
             announce_presence(&st, remote);
             if !we_dialed {
                 crate::profile::announce(&i, &st, remote, true);
+            }
+            crate::social::deliver_pending_dm_invites_locked(&i, &st, remote);
+            if let Some(f) = st.friends.get(&remote)
+                && f.status == crate::store::FriendStatus::PendingOut
+                && !crate::social::is_blocked(&st, &remote)
+            {
+                let my_color = st.profiles.get(&i.me).map_or(0x9f76fa, |p| p.view().orb_color);
+                let my_bio = st.profiles.get(&i.me).map_or_else(String::new, |p| p.view().bio);
+                let my_name = if st.name.trim().is_empty() {
+                    "Halka Kullanıcısı".to_string()
+                } else {
+                    st.name.clone()
+                };
+                send_to(&st, remote, Frame::FriendReq { name: my_name, orb_color: my_color, bio: my_bio });
             }
         }
         if st.voice.is_some() {
@@ -827,7 +922,7 @@ fn msg_items(i: &Inner, space: &Id, channel: &Id, from: u64, to: u64) -> Vec<(u6
         .unwrap_or_default()
 }
 
-/// Channels whose messages both we and `remote` may read.
+/// Channels whose messages both we and `remote` may read (skipping locally left channels).
 fn shared_channels(i: &Inner, st: &St, space: &Id, remote: &Id) -> Vec<Id> {
     let Some(l) = st.spaces.get(space) else {
         return vec![];
@@ -835,9 +930,17 @@ fn shared_channels(i: &Inner, st: &St, space: &Id, remote: &Id) -> Vec<Id> {
     l.state
         .channels
         .keys()
-        .filter(|c| l.state.can_view(&i.me, c) && l.state.can_view(remote, c))
+        .filter(|c| {
+            !st.left_channels.contains(&(*space, **c))
+                && l.state.can_view(&i.me, c)
+                && l.state.can_view(remote, c)
+        })
         .copied()
         .collect()
+}
+
+pub(crate) fn send_summaries_pub(i: &Inner, st: &mut St, remote: Id) {
+    send_summaries(i, st, remote);
 }
 
 pub(crate) fn send_summaries(i: &Inner, st: &mut St, remote: Id) {
@@ -963,8 +1066,12 @@ fn handle(i: &Arc<Inner>, remote: Id, f: Frame) -> Result<()> {
                 return Ok(());
             }
             let ours = msg_items(i, &space, &channel, 0, u64::MAX);
+            let cutoff = st.cutoffs.get(&(space, channel)).copied().unwrap_or(0);
             let mine = wire::summarize(ours.iter().copied(), MSG_BUCKET);
             for b in wire::diff(&mine, &buckets) {
+                if (b + 1).saturating_mul(MSG_BUCKET) <= cutoff {
+                    continue;
+                }
                 let ids = ours
                     .iter()
                     .filter(|(k, _)| k / MSG_BUCKET == b)
@@ -1150,6 +1257,69 @@ fn handle(i: &Arc<Inner>, remote: Id, f: Frame) -> Result<()> {
                 i.emit(Event::Changed);
             }
         }
+        Frame::FriendReq {
+            name,
+            orb_color,
+            bio,
+        } => {
+            if !crate::social::is_blocked(&st, &remote) {
+                let outcome = crate::social::apply_incoming_friend_req(
+                    i,
+                    &mut st,
+                    remote,
+                    &name,
+                    orb_color,
+                    &bio,
+                    false,
+                );
+                if matches!(outcome, crate::social::IncomingReqOutcome::Accepted) {
+                    let my_color = st.profiles.get(&i.me).map_or(0x9f76fa, |p| p.view().orb_color);
+                    let my_bio = st.profiles.get(&i.me).map_or_else(String::new, |p| p.view().bio);
+                    let my_name = if st.name.trim().is_empty() {
+                        "Halka Kullanıcısı".to_string()
+                    } else {
+                        st.name.clone()
+                    };
+                    send_to(
+                        &st,
+                        remote,
+                        Frame::FriendAccept {
+                            name: my_name,
+                            orb_color: my_color,
+                            bio: my_bio,
+                        },
+                    );
+                }
+            }
+        }
+        Frame::FriendAccept {
+            name,
+            orb_color,
+            bio,
+        } => {
+            if !crate::social::is_blocked(&st, &remote) {
+                crate::social::apply_incoming_friend_accept(
+                    i,
+                    &mut st,
+                    remote,
+                    &name,
+                    orb_color,
+                    &bio,
+                );
+            }
+        }
+        Frame::FriendRemove => {
+            crate::social::apply_incoming_friend_remove(i, &mut st, remote);
+        }
+        Frame::DmInvite { space_name: _, code } => {
+            if !crate::social::is_blocked(&st, &remote) {
+                drop(st);
+                let i2 = i.clone();
+                i.rt.spawn(async move {
+                    let _ = crate::social::accept_dm_invite(i2, remote, code).await;
+                });
+            }
+        }
     }
     Ok(())
 }
@@ -1219,6 +1389,7 @@ fn ingest_ops(
     });
     // joiner became a member: promote the connection to a full one
     if joiner.is_some() && !was_member && st.spaces[&space].state.is_member(&remote) {
+        crate::social::clear_delivered_dm_invite(i, st, &remote, &space);
         if let Some(p) = st.peers.get_mut(&remote) {
             p.joining = None;
         }
@@ -1226,6 +1397,15 @@ fn ingest_ops(
         crate::profile::announce(i, st, remote, true);
         // they missed our voice presence while joining; without this they'd never hear the room
         announce_presence(st, remote);
+    }
+    let mut newly_joined = Vec::new();
+    for id in st.spaces[&space].state.members.keys() {
+        if st.pending_dm_invites.contains_key(&(*id, space)) {
+            newly_joined.push(*id);
+        }
+    }
+    for m in newly_joined {
+        crate::social::clear_delivered_dm_invite(i, st, &m, &space);
     }
     if !st.spaces[&space].state.is_member(&i.me) && !st.joins.contains_key(&space) {
         crate::node::lose_space_locked(i, st, space);
@@ -1294,22 +1474,33 @@ fn maybe_finish_join(i: &Arc<Inner>, st: &mut St, space: Id, remote: Id) {
 pub(crate) fn enforce_access(i: &Inner, st: &mut St) {
     let me = i.me;
     let mut close = Vec::new();
-    for (m, p) in st.peers.iter_mut() {
+    let St {
+        peers,
+        spaces,
+        friends,
+        blocked,
+        ..
+    } = st;
+    for (m, p) in peers.iter_mut() {
         if p.joining.is_some() {
             continue;
         }
         // a space switched to relay-only while we bind directly stops syncing right away
         p.spaces.retain(|s| {
-            st.spaces.get(s).is_some_and(|l| {
+            spaces.get(s).is_some_and(|l| {
                 l.state.is_member(m) && l.state.is_member(&me) && !l.state.locked(i.active_relay_only)
             })
         });
-        if p.spaces.is_empty() {
+        let friend_ok = !blocked.contains_key(m)
+            && friends
+                .get(m)
+                .is_some_and(|f| f.status == crate::store::FriendStatus::Accepted);
+        if p.spaces.is_empty() && !friend_ok {
             close.push(*m);
         }
     }
     for m in close {
-        if let Some(p) = st.peers.get(&m) {
+        if let Some(p) = peers.get(&m) {
             // give the writer a moment to flush the op that revoked access, so they learn of it
             let conn = p.conn.clone();
             i.rt.spawn(async move {
@@ -1340,6 +1531,15 @@ pub(crate) fn ingest_msg(
         return Ok(());
     }
     let m = s.verify()?;
+    if st.left_channels.contains(&(m.space, m.channel)) {
+        return Ok(());
+    }
+    if !matches!(m.body, MsgBody::Delete { .. })
+        && m.ts <= st.cutoffs.get(&(m.space, m.channel)).copied().unwrap_or(0)
+    {
+        return Ok(());
+    }
+    let blocked_author = crate::social::is_blocked(st, &m.author);
     let log = st.spaces.get(&m.space).context("unknown space")?;
     let state = &log.state;
     msg::authorized(state, &m, id::now_ms())?;
@@ -1430,12 +1630,14 @@ pub(crate) fn ingest_msg(
             );
         }
     }
-    if !gone.is_empty() {
+    if blocked_author {
+        let _ = i.store.mark_read(&m.space, &m.channel, m.ts);
+    } else if !gone.is_empty() {
         i.emit(Event::Removed(gone));
     } else if let Some(v) = i.store.msg_view(&target)? {
         i.emit(Event::Message(msg_view(v)));
     }
-    if from.is_some() {
+    if from.is_some() && !blocked_author {
         i.emit(Event::Changed); // unread counts
     }
     if matches!(m.body, MsgBody::Text { .. } | MsgBody::Post { .. }) {
@@ -1463,6 +1665,10 @@ pub(crate) fn voice_changed(i: &Inner, st: &mut St) {
     voice_changed_quiet(i, st);
 }
 
+pub(crate) fn voice_changed_quiet_pub(i: &Inner, st: &mut St) {
+    voice_changed_quiet(i, st);
+}
+
 /// Recompute who we exchange audio with and where they sit (stereo pan = seat angle).
 fn voice_changed_quiet(i: &Inner, st: &mut St) {
     let Some(v) = &st.voice else {
@@ -1473,7 +1679,12 @@ fn voice_changed_quiet(i: &Inner, st: &mut St) {
     let mut others: Vec<Id> = st
         .presence
         .iter()
-        .filter(|((s, m), p)| *s == space && p.channel == channel && st.peers.contains_key(m))
+        .filter(|((s, m), p)| {
+            *s == space
+                && p.channel == channel
+                && st.peers.contains_key(m)
+                && !crate::social::is_blocked(st, m)
+        })
         .map(|((_, m), _)| *m)
         .collect();
     others.sort();
@@ -1535,6 +1746,9 @@ async fn datagram_loop(i: Arc<Inner>, conn: Connection, remote: Id) {
             continue;
         }
         let st = i.st.lock();
+        if crate::social::is_blocked(&st, &remote) {
+            continue;
+        }
         let Some(v) = &st.voice else { continue };
         if tag == Some(wire::DG_STREAM_AUDIO) {
             if st.watching.contains_key(&remote)
@@ -1620,8 +1834,16 @@ async fn uni_loop(i: Arc<Inner>, conn: Connection, remote: Id) {
                     p.last_rx = Instant::now();
                 }
                 match tag[0] {
-                    wire::UNI_STREAM => { let _ = read_gop(&i, &mut r, remote, false, &video_rate).await; }
-                    wire::UNI_STREAM_FWD => { let _ = read_gop(&i, &mut r, remote, true, &video_rate).await; }
+                    wire::UNI_STREAM => {
+                        if !crate::social::is_blocked(&i.st.lock(), &remote) {
+                            let _ = read_gop(&i, &mut r, remote, false, &video_rate).await;
+                        }
+                    }
+                    wire::UNI_STREAM_FWD => {
+                        if !crate::social::is_blocked(&i.st.lock(), &remote) {
+                            let _ = read_gop(&i, &mut r, remote, true, &video_rate).await;
+                        }
+                    }
                     crate::profile::TAG => {
                         let allowed = profile_rate.lock().allow(1.0);
                         if allowed && let Ok(_permit) = profile_reads.try_acquire() {
@@ -1987,6 +2209,13 @@ mod held_delete_tests {
         let (b, _eb) = Node::start(&dir.path().join("b")).await.unwrap();
         let space = a.create_space("Sansür", false).unwrap();
         b.join_space(&a.create_invite(space, None, None).unwrap()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !a.0.st.lock().spaces[&space].state.is_member(&b.id()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
         let ch = a.snapshot().spaces[0]
             .channels
             .iter()

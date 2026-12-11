@@ -68,6 +68,7 @@ enum Packet {
     Meta(ProfileMeta),
     WantPhoto(Id),
     Photo { hash: Id, bytes: Vec<u8> },
+    Name(String),
 }
 
 fn validate_fields(orb_color: u32, bio: &str) -> Result<()> {
@@ -104,21 +105,25 @@ fn check_photo(bytes: &[u8]) -> Result<Id> {
 
 pub(crate) fn shares_space(st: &St, me: Id, remote: Id) -> bool {
     me == remote
-        || st
-            .spaces
-            .values()
-            .any(|log| log.state.is_member(&me) && log.state.is_member(&remote))
+        || (!crate::social::is_blocked(st, &remote)
+            && (crate::social::is_accepted_friend(st, &remote)
+                || st
+                    .spaces
+                    .values()
+                    .any(|log| log.state.is_member(&me) && log.state.is_member(&remote))))
 }
 
 fn connected(st: &St, me: Id, remote: Id, conn: &Connection) -> bool {
     st.peers.get(&remote).is_some_and(|peer| {
         peer.conn.stable_id() == conn.stable_id()
             && peer.joining.is_none()
-            && peer.spaces.iter().any(|space| {
-                st.spaces
-                    .get(space)
-                    .is_some_and(|log| log.state.is_member(&me) && log.state.is_member(&remote))
-            })
+            && !crate::social::is_blocked(st, &remote)
+            && (crate::social::is_accepted_friend(st, &remote)
+                || peer.spaces.iter().any(|space| {
+                    st.spaces
+                        .get(space)
+                        .is_some_and(|log| log.state.is_member(&me) && log.state.is_member(&remote))
+                }))
     })
 }
 
@@ -197,9 +202,14 @@ impl Node {
                 meta,
             },
         );
-        if changed {
+        if changed || name_changed {
             for &remote in st.peers.keys() {
-                announce(i, &st, remote, false);
+                if changed {
+                    announce(i, &st, remote, false);
+                }
+                if name_changed {
+                    announce_name(i, &st, remote);
+                }
             }
         }
         drop(st);
@@ -241,6 +251,19 @@ pub(crate) fn announce(i: &Arc<Inner>, st: &St, remote: Id, sync: bool) {
     if let Some(packet) = packet {
         send(i, remote, peer.conn.clone(), packet);
     }
+    if sync && !st.name.trim().is_empty() {
+        announce_name(i, st, remote);
+    }
+}
+
+pub(crate) fn announce_name(i: &Arc<Inner>, st: &St, remote: Id) {
+    let Some(peer) = st.peers.get(&remote) else {
+        return;
+    };
+    if !connected(st, i.me, remote, &peer.conn) || st.name.trim().is_empty() {
+        return;
+    }
+    send(i, remote, peer.conn.clone(), Packet::Name(st.name.clone()));
 }
 
 fn send(i: &Arc<Inner>, remote: Id, conn: Connection, packet: Packet) {
@@ -317,6 +340,19 @@ pub(crate) async fn receive(
                 i.store.put_profile_photo(remote, &bytes)?;
                 profile.photo_ready = true;
                 i.emit(Event::Changed);
+            }
+        }
+        Packet::Name(name) => {
+            if op::check_name(name.trim()).is_ok() {
+                let clean = name.trim().to_string();
+                if let Some(f) = st.friends.get_mut(&remote)
+                    && f.name != clean
+                {
+                    f.name = clean;
+                    let rec = f.clone();
+                    let _ = i.store.put_friend(remote, &rec);
+                    i.emit(Event::Changed);
+                }
             }
         }
     }

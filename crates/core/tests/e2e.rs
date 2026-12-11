@@ -752,3 +752,103 @@ async fn tree_stream_forwards_to_third_watcher() {
         n.shutdown().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn friends_cross_server_profile_and_auto_dm() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (node(&dir, "ayse").await, node(&dir, "berk").await);
+    a.update_profile("Ayşe", 0x112233, "Merhaba", halka_core::PhotoEdit::Keep).unwrap();
+    b.update_profile("Berk", 0x445566, "Hazır", halka_core::PhotoEdit::Keep).unwrap();
+
+    // Add via friend code before sharing any server.
+    let code_b = b.snapshot().me.friend_code;
+    a.send_friend_request(&code_b).unwrap();
+    until("b receives pending friend request", || {
+        b.snapshot().friends.iter().any(|f| {
+            f.id == a.id() && f.status == halka_core::api::FriendStatusView::PendingIn
+        })
+    })
+    .await;
+
+    b.accept_friend(a.id()).unwrap();
+    until("both sides are accepted online friends", || {
+        a.snapshot().friends.iter().any(|f| {
+            f.id == b.id() && f.status == halka_core::api::FriendStatusView::Accepted && f.online
+        }) && b.snapshot().friends.iter().any(|f| {
+            f.id == a.id() && f.status == halka_core::api::FriendStatusView::Accepted && f.online
+        })
+    })
+    .await;
+
+    // Cross-server profile propagation: update on A appears in all servers + friend view.
+    let s1 = a.create_space("Bir", false).unwrap();
+    let s2 = a.create_space("Iki", false).unwrap();
+    b.join_space(&a.create_invite(s1, None, None).unwrap()).await.unwrap();
+    b.join_space(&a.create_invite(s2, None, None).unwrap()).await.unwrap();
+    a.update_profile("Ayşe Yeni", 0xabcdef, "Yeni bio", halka_core::PhotoEdit::Keep).unwrap();
+    until("b sees updated name and profile in all servers and friend list", || {
+        let sb = b.snapshot();
+        let prof = sb.profiles.get(&a.id()).is_some_and(|p| p.bio == "Yeni bio" && p.orb_color == 0xabcdef);
+        let in_all = sb.spaces.iter().filter(|s| !s.is_dm).count() == 2
+            && sb.spaces.iter().all(|s| {
+                s.members.iter().any(|m| m.id == a.id() && m.name == "Ayşe Yeni")
+            });
+        let fr = sb.friends.iter().any(|f| f.id == a.id() && f.name == "Ayşe Yeni");
+        prof && in_all && fr
+    })
+    .await;
+
+    // 1-click open_dm_with creates DM and automatically admits accepted friend without copy-paste.
+    let dm = a.open_dm_with(b.id()).unwrap();
+    until("b automatically joins DM and receives message", || {
+        b.snapshot().spaces.iter().any(|s| s.id == dm && s.is_dm && s.members.len() == 2)
+    })
+    .await;
+    // Opening DM a second time reuses the exact same DM space.
+    assert_eq!(a.open_dm_with(b.id()).unwrap(), dm);
+
+    // Owner leaving a DM transfers ownership and cleans up local state cleanly.
+    a.leave_space(dm).unwrap();
+    until("b retains DM as new owner while a leaves", || {
+        !a.snapshot().spaces.iter().any(|s| s.id == dm)
+            && b.snapshot().spaces.iter().any(|s| s.id == dm && s.owner == b.id())
+    })
+    .await;
+
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn channel_leave_purges_data_and_block_isolates_peer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (node(&dir, "ayse").await, node(&dir, "berk").await);
+    let s = a.create_space("Temizlik", false).unwrap();
+    let ch = text_channel(&a, s);
+    b.join_space(&a.create_invite(s, None, None).unwrap()).await.unwrap();
+
+    a.send_message(s, ch, "kalici-degil", None).unwrap();
+    until("b sees message", || {
+        !b.messages(s, ch, None, 20).unwrap().is_empty()
+    })
+    .await;
+
+    // Leaving the channel marks it left and clears local messages permanently.
+    b.leave_channel(s, ch).unwrap();
+    assert!(b.snapshot().spaces[0].channels.iter().any(|c| c.id == ch && c.left));
+    assert!(b.messages(s, ch, None, 20).unwrap().is_empty());
+
+    // Blocking a peer removes friendship and refuses direct DM opening / social requests.
+    b.send_friend_request(&a.snapshot().me.friend_code).unwrap();
+    until("a sees request", || {
+        !a.snapshot().friends.is_empty()
+    })
+    .await;
+    a.block_user(b.id(), Some("Berk".into())).unwrap();
+    assert!(a.snapshot().blocked.iter().any(|x| x.id == b.id()));
+    assert!(a.snapshot().friends.is_empty());
+    assert!(a.open_dm_with(b.id()).is_err());
+
+    a.shutdown().await;
+    b.shutdown().await;
+}

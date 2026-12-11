@@ -3,7 +3,7 @@ import { Check, ChevronsUpDown, Keyboard, Mic, RefreshCw, ShieldAlert, ShieldChe
 import { call, errText, type AudioDevices, type AudioStats, type ConnectionMode, type FirewallStatus, type NetworkDiagnostics, type Settings, type VoiceQuality } from "@/ipc";
 import { useApp } from "@/state/store";
 import { levelRef } from "@/lib/levels";
-import { fail } from "@/lib/actions";
+import { fail, unblockUser } from "@/lib/actions";
 import { cn } from "@/lib/utils";
 import { DEAFEN_SHORTCUT, MUTE_SHORTCUT, QUICK_SHARE_SHORTCUT, WATCH_FULLSCREEN_SHORTCUT } from "@/lib/shortcutLabels";
 import { usesNativeCapture } from "@/media/share";
@@ -552,6 +552,35 @@ function Privacy() {
           </form>
         </div>
       </Group>
+
+      <BlockedGroup />
     </>
+  );
+}
+
+function BlockedGroup() {
+  const blocked = useApp((s) => s.snap!.blocked);
+  return (
+    <Group title={`Engellenen kullanıcılar (${blocked.length})`}>
+      <div className="py-3">
+        {blocked.length === 0 ? (
+          <p className="text-xs text-ink-3">Engellenmiş kimse yok. Bir kullanıcıyı engellediğinde sesi, yayını ve arkadaşlık/DM istekleri kesilir.</p>
+        ) : (
+          <ul className="rounded-md border border-line">
+            {blocked.map((b) => (
+              <li key={b.id} className="flex h-9 items-center gap-2 border-b border-line px-2.5 last:border-b-0">
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-xs font-medium text-ink-1">{b.name}</div>
+                  <div className="font-mono text-[10px] text-ink-3">{b.code}</div>
+                </div>
+                <Button size="xs" variant="secondary" onClick={() => void unblockUser(b.id)}>
+                  Engeli kaldır
+                </Button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </Group>
   );
 }

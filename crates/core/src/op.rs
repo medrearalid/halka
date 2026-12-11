@@ -107,6 +107,10 @@ pub enum OpBody {
     },
     /// Marks this space as a private chat (DM / group DM). Appended last for postcard compat.
     MarkDm,
+    /// Owner transfers ownership to another member (lets DM creators leave without killing group DMs).
+    TransferOwner {
+        to: Id,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

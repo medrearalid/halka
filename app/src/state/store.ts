@@ -55,6 +55,7 @@ interface AppState extends Persisted {
   setPeerVolume(member: Id, v: number): void;
   loadMessages(space: Id, channel: Id, older?: boolean): Promise<void>;
   trimMessages(channel: Id, keep: number): void;
+  purgeLocalChannel(space: Id, channel: Id): void;
 }
 
 const KEY = "halka.ui.v1";
@@ -168,6 +169,21 @@ export const useApp = create<AppState>()((set, get) => ({
     if (!cur || cur.items.length <= keep) return;
     set((s) => ({ msgs: { ...s.msgs, [channel]: { ...cur, items: cur.items.slice(-keep), hasMore: true } } }));
   },
+  purgeLocalChannel(space, channel) {
+    set((s) => {
+      const msgs = { ...s.msgs };
+      delete msgs[channel];
+      const lastChannel = { ...s.lastChannel };
+      if (lastChannel[space] === channel) delete lastChannel[space];
+      const nextCh =
+        s.channel === channel
+          ? s.snap?.spaces
+              .find((x) => x.id === space)
+              ?.channels.find((c) => c.id !== channel && !c.left)?.id ?? null
+          : s.channel;
+      return { msgs, lastChannel, channel: nextCh };
+    });
+  },
 }));
 
 /** A just-created space/channel may be selected before a snapshot contains it. */
@@ -186,9 +202,9 @@ function reconciledSelection(s: AppState, snap: Snapshot): Partial<AppState> {
   if (!space) {
     return { space: null, channel: null, welcome: true };
   }
-  let ch = space.channels.find((c) => c.id === s.channel);
-  if (!ch) ch = space.channels.find((c) => c.id === s.lastChannel[space.id]);
-  if (!ch) ch = space.channels.find((c) => c.kind === "text") ?? space.channels[0];
+  let ch = space.channels.find((c) => c.id === s.channel && !c.left);
+  if (!ch) ch = space.channels.find((c) => c.id === s.lastChannel[space.id] && !c.left);
+  if (!ch) ch = space.channels.find((c) => c.kind === "text" && !c.left) ?? space.channels.find((c) => !c.left);
   const nextCh = ch?.id ?? null;
   if (space.id !== s.space || nextCh !== s.channel) {
     return { space: space.id, channel: nextCh };
@@ -256,6 +272,8 @@ export async function boot() {
       useApp.setState({ msgs: { ...s.msgs, [m.channel]: { ...cur, items: mergeMessages(cur.items, [m]) } } });
     }
     const viewing = !s.welcome && m.channel === visibleChat(s)?.id && document.hasFocus();
+    const blocked = s.snap?.blocked.some((b) => b.id === m.author) ?? false;
+    if (blocked) return;
     if (viewing) {
       markReadSoon(m.space, m.channel);
     } else if (s.statusSounds && m.author !== s.snap?.me.id && Date.now() - m.ts < 15_000) {

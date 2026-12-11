@@ -3,6 +3,7 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronsUpDown,
+  Copy,
   Hash,
   HeadphoneOff,
   House,
@@ -15,11 +16,14 @@ import {
   PhoneOff,
   Plus,
   Radio,
+  RotateCcw,
   Search,
   Settings,
   SlidersHorizontal,
   Ticket,
+  UserCheck,
   UserPlus,
+  UserX,
   Volume2,
   X,
 } from "lucide-react";
@@ -28,9 +32,10 @@ import { useApp } from "@/state/store";
 import { dmPeers, has, memberOf, spaceDisplayName, useSpace } from "@/lib/space";
 import { hueOf, initials } from "@/lib/avatar";
 import { levelRef } from "@/lib/levels";
-import { joinVoice, leaveVoice, toggleMute } from "@/lib/actions";
+import { acceptFriend, copy, joinVoice, leaveVoice, openDmWith, rejoinChannelClean, removeFriend, sendFriendRequest, toggleMute } from "@/lib/actions";
 import { MUTE_SHORTCUT } from "@/lib/shortcutLabels";
 import { cn } from "@/lib/utils";
+import { ContextMenu, ContextMenuTrigger } from "@/components/ui/context-menu";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -40,6 +45,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Avatar, IconBtn, Kbd, RelayMark } from "./common";
+import { ChannelContextMenuContent, PersonContextMenuContent, SpaceContextMenuContent } from "./ContextMenus";
 
 export function Sidebar() {
   const space = useSpace();
@@ -52,7 +58,9 @@ export function Sidebar() {
 
   const regular = spaces.filter((s) => !s.is_dm);
   const dms = spaces.filter((s) => s.is_dm);
-  const dmUnread = dms.reduce((n, s) => n + s.channels.reduce((a, c) => a + c.unread, 0), 0);
+  const friends = useApp((s) => s.snap!.friends);
+  const pendingCount = friends.filter((f) => f.status === "pending_in").length;
+  const dmUnread = dms.reduce((n, s) => n + s.channels.reduce((a, c) => a + c.unread, 0), 0) + pendingCount;
   const dmVoiceCount = dms.reduce((n, s) => n + s.channels.reduce((a, c) => a + c.voice.length, 0), 0);
 
   async function quickDm() {
@@ -121,41 +129,46 @@ export function Sidebar() {
             const unread = s.channels.reduce((n, c) => n + c.unread, 0);
             const liveVoice = s.channels.some((c) => c.voice.length > 0);
             return (
-              <Tooltip key={s.id}>
-                <TooltipTrigger asChild>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setTabOverride(null);
-                      select(s.id);
-                    }}
-                    className="group relative grid size-10 shrink-0 place-items-center"
-                  >
-                    <span
-                      className={cn(
-                        "absolute -left-2 w-1 rounded-r-full bg-copper transition-all duration-150",
-                        active ? "h-6" : unread > 0 ? "h-2 bg-ink-2 group-hover:h-4" : "h-0 group-hover:h-3",
-                      )}
-                    />
-                    <span
-                      className={cn(
-                        "grid size-10 place-items-center transition-all duration-150",
-                        active ? "rounded-xl bg-paper-2 ring-1 ring-copper/60" : "rounded-2xl bg-paper-1 group-hover:rounded-xl group-hover:bg-paper-2",
-                        liveVoice && !active && "ring-1 ring-live/60",
-                      )}
-                    >
-                      <SpaceGlyph space={s} size={24} />
-                    </span>
-                    {liveVoice && <span className="absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full bg-live ring-2 ring-paper-0" />}
-                    {unread > 0 && !active && (
-                      <span className="num absolute -top-1 -right-1 grid min-w-4 place-items-center rounded-full bg-copper px-1 text-[9px] font-bold text-copper-ink ring-2 ring-paper-0">
-                        {unread > 99 ? "99+" : unread}
-                      </span>
-                    )}
-                  </button>
-                </TooltipTrigger>
-                <TooltipContent side="right">{s.name}</TooltipContent>
-              </Tooltip>
+              <ContextMenu key={s.id}>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <ContextMenuTrigger asChild>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTabOverride(null);
+                          select(s.id);
+                        }}
+                        className="group relative grid size-10 shrink-0 place-items-center"
+                      >
+                        <span
+                          className={cn(
+                            "absolute -left-2 w-1 rounded-r-full bg-copper transition-all duration-150",
+                            active ? "h-6" : unread > 0 ? "h-2 bg-ink-2 group-hover:h-4" : "h-0 group-hover:h-3",
+                          )}
+                        />
+                        <span
+                          className={cn(
+                            "grid size-10 place-items-center transition-all duration-150",
+                            active ? "rounded-xl bg-paper-2 ring-1 ring-copper/60" : "rounded-2xl bg-paper-1 group-hover:rounded-xl group-hover:bg-paper-2",
+                            liveVoice && !active && "ring-1 ring-live/60",
+                          )}
+                        >
+                          <SpaceGlyph space={s} size={24} />
+                        </span>
+                        {liveVoice && <span className="absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full bg-live ring-2 ring-paper-0" />}
+                        {unread > 0 && !active && (
+                          <span className="num absolute -top-1 -right-1 grid min-w-4 place-items-center rounded-full bg-copper px-1 text-[9px] font-bold text-copper-ink ring-2 ring-paper-0">
+                            {unread > 99 ? "99+" : unread}
+                          </span>
+                        )}
+                      </button>
+                    </ContextMenuTrigger>
+                  </TooltipTrigger>
+                  <TooltipContent side="right">{s.name}</TooltipContent>
+                </Tooltip>
+                <SpaceContextMenuContent space={s} />
+              </ContextMenu>
             );
           })}
         </div>
@@ -241,38 +254,43 @@ function SpaceDrawer({ space }: { space: SpaceView }) {
   const { openDialog } = useApp.getState();
   return (
     <>
-      <div className="flex h-11 shrink-0 items-center gap-1.5 border-b border-line px-2.5">
-        <DropdownMenu>
-          <DropdownMenuTrigger className="flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-md px-1.5 text-left outline-none hover:bg-paper-2 data-[state=open]:bg-paper-2">
-            <span className="min-w-0 flex-1 truncate text-[13px] font-semibold tracking-tight">{space.name}</span>
-            {space.relay_required && <RelayMark />}
-            <ChevronsUpDown className="size-3.5 shrink-0 text-ink-3" />
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="start" sideOffset={4} className="w-[210px]">
-            {has(space, "invite") && (
-              <DropdownMenuItem onSelect={() => openDialog("invite")}>
-                <UserPlus /> Davet et
-              </DropdownMenuItem>
-            )}
-            {has(space, "manage_channels") && (
-              <DropdownMenuItem onSelect={() => openDialog("create-channel")}>
-                <Plus /> Kanal oluştur
-              </DropdownMenuItem>
-            )}
-            <DropdownMenuItem onSelect={() => openDialog("space-settings")}>
-              <SlidersHorizontal /> Halkayı yönet
-            </DropdownMenuItem>
-            {space.owner !== meId && (
-              <>
-                <DropdownMenuSeparator />
-                <DropdownMenuItem variant="destructive" onSelect={() => openDialog("space-settings", "leave")}>
-                  <LogOut /> Halkadan ayrıl
+      <ContextMenu>
+        <ContextMenuTrigger asChild>
+          <div className="flex h-11 shrink-0 items-center gap-1.5 border-b border-line px-2.5">
+            <DropdownMenu>
+              <DropdownMenuTrigger className="flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-md px-1.5 text-left outline-none hover:bg-paper-2 data-[state=open]:bg-paper-2">
+                <span className="min-w-0 flex-1 truncate text-[13px] font-semibold tracking-tight">{space.name}</span>
+                {space.relay_required && <RelayMark />}
+                <ChevronsUpDown className="size-3.5 shrink-0 text-ink-3" />
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="start" sideOffset={4} className="w-[210px]">
+                {has(space, "invite") && (
+                  <DropdownMenuItem onSelect={() => openDialog("invite")}>
+                    <UserPlus /> Davet et
+                  </DropdownMenuItem>
+                )}
+                {has(space, "manage_channels") && (
+                  <DropdownMenuItem onSelect={() => openDialog("create-channel")}>
+                    <Plus /> Kanal oluştur
+                  </DropdownMenuItem>
+                )}
+                <DropdownMenuItem onSelect={() => openDialog("space-settings")}>
+                  <SlidersHorizontal /> Halkayı yönet
                 </DropdownMenuItem>
-              </>
-            )}
-          </DropdownMenuContent>
-        </DropdownMenu>
-      </div>
+                {space.owner !== meId && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem variant="destructive" onSelect={() => openDialog("space-settings", "leave")}>
+                      <LogOut /> Halkadan ayrıl
+                    </DropdownMenuItem>
+                  </>
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+        </ContextMenuTrigger>
+        <SpaceContextMenuContent space={space} />
+      </ContextMenu>
 
       <button
         onClick={() => useApp.getState().setPalette(true)}
@@ -290,7 +308,15 @@ function SpaceDrawer({ space }: { space: SpaceView }) {
 
 function DmDrawer({ spaces, activeId, meId, onSelect }: { spaces: SpaceView[]; activeId: string | null; meId: string; onSelect: () => void }) {
   const [busy, setBusy] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
+  const [friendCodeInput, setFriendCodeInput] = useState("");
+  const [friendsOpen, setFriendsOpen] = useState(true);
+  const friends = useApp((s) => s.snap!.friends);
+  const myFriendCode = useApp((s) => s.snap!.me.friend_code);
   const { select, openDialog, toast } = useApp.getState();
+
+  const pendingIn = friends.filter((f) => f.status === "pending_in");
+  const accepted = friends.filter((f) => f.status === "accepted");
 
   async function newDm() {
     if (busy) return;
@@ -309,8 +335,11 @@ function DmDrawer({ spaces, activeId, meId, onSelect }: { spaces: SpaceView[]; a
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex h-11 shrink-0 items-center justify-between border-b border-line px-3">
-        <span className="text-[13px] font-semibold tracking-tight">Özel Sohbetler</span>
+        <span className="text-[13px] font-semibold tracking-tight">Özel & Arkadaşlar</span>
         <div className="flex items-center gap-0.5">
+          <IconBtn label="Arkadaş ekle" side="bottom" onClick={() => setAddOpen((v) => !v)} className={cn(addOpen && "bg-paper-2 text-copper")}>
+            <UserPlus />
+          </IconBtn>
           <IconBtn label="Davet koduyla katıl" side="bottom" onClick={() => openDialog("join-space")}>
             <Ticket />
           </IconBtn>
@@ -319,6 +348,42 @@ function DmDrawer({ spaces, activeId, meId, onSelect }: { spaces: SpaceView[]; a
           </IconBtn>
         </div>
       </div>
+
+      {addOpen && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!friendCodeInput.trim()) return;
+            void sendFriendRequest(friendCodeInput).then((id) => {
+              if (id) {
+                setFriendCodeInput("");
+                setAddOpen(false);
+              }
+            });
+          }}
+          className="space-y-1.5 border-b border-line bg-paper-1/60 px-2.5 py-2"
+        >
+          <input
+            value={friendCodeInput}
+            onChange={(e) => setFriendCodeInput(e.target.value)}
+            placeholder="halka-kisi:... veya kimlik"
+            autoFocus
+            className="h-7 w-full rounded border border-line bg-paper-0 px-2 text-xs text-ink-1 placeholder:text-ink-3 focus:border-copper focus:outline-none"
+          />
+          <div className="flex items-center justify-between gap-1">
+            <button
+              type="button"
+              onClick={() => void copy(myFriendCode, "Arkadaş kodun kopyalandı")}
+              className="flex items-center gap-1 text-[10.5px] text-ink-3 hover:text-copper"
+            >
+              <Copy className="size-3" /> Kodumu kopyala
+            </button>
+            <button type="submit" disabled={!friendCodeInput.trim()} className="rounded bg-copper px-2 py-0.5 text-[11px] font-medium text-copper-ink disabled:opacity-40">
+              Ekle
+            </button>
+          </div>
+        </form>
+      )}
 
       <button
         onClick={() => useApp.getState().setPalette(true)}
@@ -329,56 +394,125 @@ function DmDrawer({ spaces, activeId, meId, onSelect }: { spaces: SpaceView[]; a
         <Kbd>Ctrl K</Kbd>
       </button>
 
-      <nav className="min-h-0 flex-1 overflow-y-auto px-2 pt-2.5 pb-2" aria-label="Özel sohbetler">
-        {spaces.length === 0 ? (
-          <div className="px-2 py-8 text-center text-xs text-ink-3">
-            Henüz özel sohbet yok. Sağ üstteki <span className="text-ink-1">+</span> ile başlatabilir, davet kodu paylaşarak istediğin kişileri ekleyebilirsin.
-          </div>
-        ) : (
-          <ul className="flex flex-col gap-0.5">
-            {spaces.map((s) => {
-              const title = spaceDisplayName(s, meId);
-              const others = dmPeers(s, meId);
-              const first = others[0];
-              const unread = s.channels.reduce((n, c) => n + c.unread, 0);
-              const voiceCount = s.channels.reduce((n, c) => n + c.voice.length, 0);
-              const active = s.id === activeId;
-              return (
-                <li key={s.id}>
+      <nav className="min-h-0 flex-1 space-y-3 overflow-y-auto px-2 pt-2.5 pb-2" aria-label="Özel sohbetler ve arkadaşlar">
+        {pendingIn.length > 0 && (
+          <section>
+            <div className="mb-1 px-1 text-2xs font-medium tracking-wider text-copper uppercase">İstekler ({pendingIn.length})</div>
+            <ul className="space-y-1">
+              {pendingIn.map((f) => (
+                <li key={f.id} className="flex items-center gap-1.5 rounded-md border border-copper/30 bg-paper-1 px-2 py-1">
+                  <Avatar id={f.id} name={f.name} size={20} online={f.online} />
+                  <span className="min-w-0 flex-1 truncate text-xs font-medium text-ink-1">{f.name}</span>
                   <button
-                    onClick={() => {
-                      onSelect();
-                      select(s.id);
-                    }}
-                    className={cn(
-                      "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors duration-150 hover:bg-paper-2",
-                      active ? "bg-paper-2 text-ink-1 shadow-[inset_2px_0_0_var(--copper)]" : "text-ink-2",
-                    )}
+                    type="button"
+                    aria-label="Kabul et"
+                    onClick={() => void acceptFriend(f.id)}
+                    className="grid size-5 place-items-center rounded text-live hover:bg-live-soft"
                   >
-                    {first ? (
-                      <Avatar id={first.id} name={first.name} size={24} online={others.some((m) => m.online)} />
-                    ) : (
-                      <span className="grid size-6 shrink-0 place-items-center rounded-full bg-paper-3 text-ink-3">
-                        <MessageCircle className="size-3" />
-                      </span>
-                    )}
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-[13px] font-medium">{title}</span>
-                      <span className="block text-[10px] text-ink-3">
-                        {others.length > 1 ? `${s.members.length} kişi` : first?.online ? (first.conn === "direct" ? "Doğrudan" : "Relay") : "Çevrimdışı"}
-                      </span>
-                    </span>
-                    {voiceCount > 0 && <Volume2 className="size-3.5 shrink-0 text-live" />}
-                    {unread > 0 && !active && (
-                      <span className="num min-w-4 rounded-[4px] bg-copper-soft px-1 text-center text-2xs font-semibold text-copper">
-                        {unread > 99 ? "99+" : unread}
-                      </span>
-                    )}
+                    <UserCheck className="size-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Reddet"
+                    onClick={() => void removeFriend(f.id, "İstek reddedildi")}
+                    className="grid size-5 place-items-center rounded text-ink-3 hover:bg-danger-soft hover:text-danger"
+                  >
+                    <UserX className="size-3.5" />
                   </button>
                 </li>
-              );
-            })}
-          </ul>
+              ))}
+            </ul>
+          </section>
+        )}
+
+        <section>
+          <div className="mb-1 px-1 text-2xs font-medium tracking-wider text-ink-3 uppercase">Sohbetler ({spaces.length})</div>
+          {spaces.length === 0 ? (
+            <div className="px-2 py-3 text-xs text-ink-3">
+              Henüz özel sohbet yok. Sağ üstten başlatabilir veya bir arkadaşa sağ tıklayıp mesaj atabilirsin.
+            </div>
+          ) : (
+            <ul className="flex flex-col gap-0.5">
+              {spaces.map((s) => {
+                const title = spaceDisplayName(s, meId);
+                const others = dmPeers(s, meId);
+                const first = others[0];
+                const unread = s.channels.reduce((n, c) => n + c.unread, 0);
+                const voiceCount = s.channels.reduce((n, c) => n + c.voice.length, 0);
+                const active = s.id === activeId;
+                return (
+                  <li key={s.id}>
+                    <ContextMenu>
+                      <ContextMenuTrigger asChild>
+                        <button
+                          onClick={() => {
+                            onSelect();
+                            select(s.id);
+                          }}
+                          className={cn(
+                            "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors duration-150 hover:bg-paper-2",
+                            active ? "bg-paper-2 text-ink-1 shadow-[inset_2px_0_0_var(--copper)]" : "text-ink-2",
+                          )}
+                        >
+                          {first ? (
+                            <Avatar id={first.id} name={first.name} size={24} online={others.some((m) => m.online)} />
+                          ) : (
+                            <span className="grid size-6 shrink-0 place-items-center rounded-full bg-paper-3 text-ink-3">
+                              <MessageCircle className="size-3" />
+                            </span>
+                          )}
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate text-[13px] font-medium">{title}</span>
+                            <span className="block text-[10px] text-ink-3">
+                              {others.length > 1 ? `${s.members.length} kişi` : first?.online ? (first.conn === "direct" ? "Doğrudan" : "Relay") : "Çevrimdışı"}
+                            </span>
+                          </span>
+                          {voiceCount > 0 && <Volume2 className="size-3.5 shrink-0 text-live" />}
+                          {unread > 0 && !active && (
+                            <span className="num min-w-4 rounded-[4px] bg-copper-soft px-1 text-center text-2xs font-semibold text-copper">
+                              {unread > 99 ? "99+" : unread}
+                            </span>
+                          )}
+                        </button>
+                      </ContextMenuTrigger>
+                      <SpaceContextMenuContent space={s} />
+                    </ContextMenu>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </section>
+
+        {accepted.length > 0 && (
+          <CollapsibleSection label="Arkadaşlar" count={accepted.length} open={friendsOpen} onToggle={() => setFriendsOpen((v) => !v)}>
+            <ul className="flex flex-col gap-0.5">
+              {accepted.map((f) => (
+                <li key={f.id}>
+                  <ContextMenu>
+                    <ContextMenuTrigger asChild>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSelect();
+                          void openDmWith(f.id);
+                        }}
+                        className="flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-ink-2 transition-colors hover:bg-paper-2 hover:text-ink-1"
+                      >
+                        <Avatar id={f.id} name={f.name} size={22} online={f.online} />
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-xs font-medium">{f.name}</span>
+                          {f.bio && <span className="block truncate text-[10px] text-ink-3">{f.bio}</span>}
+                        </span>
+                        <span className={cn("size-1.5 shrink-0 rounded-full", f.online ? (f.conn === "direct" ? "bg-live" : "bg-warn") : "bg-ink-3/50")} />
+                      </button>
+                    </ContextMenuTrigger>
+                    <PersonContextMenuContent id={f.id} nameHint={f.name} codeHint={f.code} />
+                  </ContextMenu>
+                </li>
+              ))}
+            </ul>
+          </CollapsibleSection>
         )}
       </nav>
     </div>
@@ -426,13 +560,16 @@ function ChannelList({ space }: { space: SpaceView }) {
   const [query, setQuery] = useState("");
   const [textOpen, setTextOpen] = useState(true);
   const [voiceOpen, setVoiceOpen] = useState(true);
+  const [leftOpen, setLeftOpen] = useState(false);
 
   const q = query.trim().toLowerCase();
-  const text = space.channels.filter((c) => c.kind === "text" && (!q || c.name.toLowerCase().includes(q)));
-  const voice = space.channels.filter(
+  const visibleChannels = space.channels.filter((c) => !c.left);
+  const leftChannels = space.channels.filter((c) => c.left);
+  const text = visibleChannels.filter((c) => c.kind === "text" && (!q || c.name.toLowerCase().includes(q)));
+  const voice = visibleChannels.filter(
     (c) => c.kind === "voice" && (!q || c.name.toLowerCase().includes(q) || c.voice.some((id) => memberOf(space, id)?.name.toLowerCase().includes(q))),
   );
-  const activeVoiceRooms = space.channels.filter((c) => c.kind === "voice" && c.voice.length > 0);
+  const activeVoiceRooms = visibleChannels.filter((c) => c.kind === "voice" && c.voice.length > 0);
 
   const add = has(space, "manage_channels") ? (
     <button
@@ -492,23 +629,28 @@ function ChannelList({ space }: { space: SpaceView }) {
           <ul className="flex flex-col gap-px">
             {text.map((c) => (
               <li key={c.id}>
-                <button
-                  onClick={() => select(space.id, c.id)}
-                  aria-current={c.id === active ? "page" : undefined}
-                  className={cn(
-                    "group flex h-7 w-full items-center gap-1.5 rounded-md px-2 text-left text-[13px] transition-colors duration-150 hover:bg-paper-2",
-                    c.id === active ? "bg-paper-2 text-ink-1 shadow-[inset_2px_0_0_var(--copper)] hover:bg-paper-2" : c.unread ? "font-medium text-ink-1" : "text-ink-2",
-                  )}
-                >
-                  <Hash className="size-3.5 shrink-0 text-ink-3" />
-                  <span className="min-w-0 flex-1 truncate">{c.name}</span>
-                  {c.private_roles && <Lock className="size-3 text-ink-3" aria-label="Özel kanal" />}
-                  {c.unread > 0 && c.id !== active && (
-                    <span className="num min-w-4 rounded-[4px] bg-copper-soft px-1 text-center text-2xs font-semibold text-copper">
-                      {c.unread > 99 ? "99+" : c.unread}
-                    </span>
-                  )}
-                </button>
+                <ContextMenu>
+                  <ContextMenuTrigger asChild>
+                    <button
+                      onClick={() => select(space.id, c.id)}
+                      aria-current={c.id === active ? "page" : undefined}
+                      className={cn(
+                        "group flex h-7 w-full items-center gap-1.5 rounded-md px-2 text-left text-[13px] transition-colors duration-150 hover:bg-paper-2",
+                        c.id === active ? "bg-paper-2 text-ink-1 shadow-[inset_2px_0_0_var(--copper)] hover:bg-paper-2" : c.unread ? "font-medium text-ink-1" : "text-ink-2",
+                      )}
+                    >
+                      <Hash className="size-3.5 shrink-0 text-ink-3" />
+                      <span className="min-w-0 flex-1 truncate">{c.name}</span>
+                      {c.private_roles && <Lock className="size-3 text-ink-3" aria-label="Özel kanal" />}
+                      {c.unread > 0 && c.id !== active && (
+                        <span className="num min-w-4 rounded-[4px] bg-copper-soft px-1 text-center text-2xs font-semibold text-copper">
+                          {c.unread > 99 ? "99+" : c.unread}
+                        </span>
+                      )}
+                    </button>
+                  </ContextMenuTrigger>
+                  <ChannelContextMenuContent space={space} channel={c} />
+                </ContextMenu>
               </li>
             ))}
           </ul>
@@ -521,6 +663,27 @@ function ChannelList({ space }: { space: SpaceView }) {
             ))}
           </ul>
         </CollapsibleSection>
+
+        {leftChannels.length > 0 && (
+          <CollapsibleSection label="Ayrılınanlar" count={leftChannels.length} open={leftOpen} onToggle={() => setLeftOpen((v) => !v)}>
+            <ul className="flex flex-col gap-0.5">
+              {leftChannels.map((c) => (
+                <li key={c.id} className="flex h-7 items-center gap-1.5 rounded-md px-2 text-xs text-ink-3 hover:bg-paper-2 hover:text-ink-1">
+                  {c.kind === "voice" ? <Volume2 className="size-3 shrink-0" /> : <Hash className="size-3 shrink-0" />}
+                  <span className="min-w-0 flex-1 truncate">{c.name}</span>
+                  <button
+                    type="button"
+                    title="Kanala geri katıl"
+                    onClick={() => void rejoinChannelClean(space.id, c.id)}
+                    className="grid size-5 place-items-center rounded text-ink-3 hover:bg-paper-3 hover:text-copper"
+                  >
+                    <RotateCcw className="size-3" />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </CollapsibleSection>
+        )}
       </div>
     </nav>
   );
@@ -530,21 +693,26 @@ function VoiceRow({ space, c, active, joined }: { space: SpaceView; c: ChannelVi
   const live = c.voice.length > 0;
   return (
     <li>
-      <button
-        onClick={() => useApp.getState().select(space.id, c.id)}
-        onDoubleClick={() => void joinVoice(space.id, c.id)}
-        aria-current={active ? "page" : undefined}
-        className={cn(
-          "flex h-7 w-full items-center gap-1.5 rounded-md px-2 text-left text-[13px] transition-colors duration-150 hover:bg-paper-2",
-          active ? "bg-paper-2 text-ink-1 shadow-[inset_2px_0_0_var(--copper)] hover:bg-paper-2" : "text-ink-2",
-        )}
-      >
-        <Volume2 className={cn("size-3.5 shrink-0", joined ? "text-live" : live ? "text-ink-1" : "text-ink-3")} />
-        <span className="min-w-0 flex-1 truncate">{c.name}</span>
-        {c.private_roles && <Lock className="size-3 text-ink-3" />}
-        {c.unread > 0 && <span className="size-1.5 shrink-0 rounded-full bg-copper" role="img" aria-label="Okunmamış mesajlar" />}
-        {live && <span className="num text-[11px] font-medium text-live">{c.voice.length}</span>}
-      </button>
+      <ContextMenu>
+        <ContextMenuTrigger asChild>
+          <button
+            onClick={() => useApp.getState().select(space.id, c.id)}
+            onDoubleClick={() => void joinVoice(space.id, c.id)}
+            aria-current={active ? "page" : undefined}
+            className={cn(
+              "flex h-7 w-full items-center gap-1.5 rounded-md px-2 text-left text-[13px] transition-colors duration-150 hover:bg-paper-2",
+              active ? "bg-paper-2 text-ink-1 shadow-[inset_2px_0_0_var(--copper)] hover:bg-paper-2" : "text-ink-2",
+            )}
+          >
+            <Volume2 className={cn("size-3.5 shrink-0", joined ? "text-live" : live ? "text-ink-1" : "text-ink-3")} />
+            <span className="min-w-0 flex-1 truncate">{c.name}</span>
+            {c.private_roles && <Lock className="size-3 text-ink-3" />}
+            {c.unread > 0 && <span className="size-1.5 shrink-0 rounded-full bg-copper" role="img" aria-label="Okunmamış mesajlar" />}
+            {live && <span className="num text-[11px] font-medium text-live">{c.voice.length}</span>}
+          </button>
+        </ContextMenuTrigger>
+        <ChannelContextMenuContent space={space} channel={c} />
+      </ContextMenu>
       {live && (
         <ul className="mt-0.5 mb-1 ml-3.5 flex flex-col gap-px border-l border-line pl-2">
           {c.voice.map((id) => {
@@ -553,26 +721,31 @@ function VoiceRow({ space, c, active, joined }: { space: SpaceView; c: ChannelVi
             const streaming = c.streams.includes(id);
             return (
               <li key={id}>
-                <button
-                  type="button"
-                  onClick={(e) => useApp.getState().openProfile(id, space.id, e.currentTarget)}
-                  className="flex h-6 w-full items-center gap-1.5 rounded px-1.5 text-left text-xs text-ink-2 transition-colors hover:bg-paper-2 hover:text-ink-1"
-                >
-                  <Avatar id={id} name={m?.name ?? "?"} size={16} />
-                  <span className="min-w-0 flex-1 truncate">{m?.name ?? "…"}</span>
-                  {m && m.conn !== "self" && m.conn !== "none" && (
-                    <span
-                      className={cn("size-1.5 shrink-0 rounded-full", m.conn === "direct" ? "bg-live" : "bg-warn")}
-                      title={m.conn === "direct" ? "Doğrudan bağlı" : "Relay üzerinden bağlı"}
-                    />
-                  )}
-                  {streaming && <MonitorUp className="size-3 shrink-0 text-copper" aria-label="Ekran paylaşıyor" />}
-                  {v?.deafened ? (
-                    <HeadphoneOff className="size-3 shrink-0 text-danger" aria-label="Sağır" />
-                  ) : v?.muted ? (
-                    <MicOff className="size-3 shrink-0 text-danger" aria-label="Susturulmuş" />
-                  ) : null}
-                </button>
+                <ContextMenu>
+                  <ContextMenuTrigger asChild>
+                    <button
+                      type="button"
+                      onClick={(e) => useApp.getState().openProfile(id, space.id, e.currentTarget)}
+                      className="flex h-6 w-full items-center gap-1.5 rounded px-1.5 text-left text-xs text-ink-2 transition-colors hover:bg-paper-2 hover:text-ink-1"
+                    >
+                      <Avatar id={id} name={m?.name ?? "?"} size={16} />
+                      <span className="min-w-0 flex-1 truncate">{m?.name ?? "…"}</span>
+                      {m && m.conn !== "self" && m.conn !== "none" && (
+                        <span
+                          className={cn("size-1.5 shrink-0 rounded-full", m.conn === "direct" ? "bg-live" : "bg-warn")}
+                          title={m.conn === "direct" ? "Doğrudan bağlı" : "Relay üzerinden bağlı"}
+                        />
+                      )}
+                      {streaming && <MonitorUp className="size-3 shrink-0 text-copper" aria-label="Ekran paylaşıyor" />}
+                      {v?.deafened ? (
+                        <HeadphoneOff className="size-3 shrink-0 text-danger" aria-label="Sağır" />
+                      ) : v?.muted ? (
+                        <MicOff className="size-3 shrink-0 text-danger" aria-label="Susturulmuş" />
+                      ) : null}
+                    </button>
+                  </ContextMenuTrigger>
+                  <PersonContextMenuContent id={id} space={space} member={m} />
+                </ContextMenu>
               </li>
             );
           })}

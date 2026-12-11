@@ -22,6 +22,8 @@ export interface Me {
   name: string;
   /** Short, human-comparable safety code derived from the public key, e.g. "KQ4M-7TXA-P2LD". */
   code: string;
+  /** Shareable persistent code to add this peer as a friend outside shared servers. */
+  friend_code: string;
 }
 
 export type ChannelKind = "text" | "voice";
@@ -39,6 +41,7 @@ export interface ChannelView {
   unread: number;
   /** Default message lifetime (ms); senders may only shorten it. */
   ttl_ms: number | null;
+  left: boolean;
 }
 
 export interface RoleView {
@@ -212,11 +215,38 @@ export interface FirewallStatus {
   exe: string;
 }
 
+export type FriendStatus = "accepted" | "pending_in" | "pending_out";
+
+export interface FriendView {
+  id: Id;
+  name: string;
+  code: string;
+  status: FriendStatus;
+  online: boolean;
+  conn: ConnKind;
+  rtt_ms: number | null;
+  relay_reason: RelayReason | null;
+  link: LinkView | null;
+  bio: string;
+  orb_color: number;
+  photo: Id | null;
+  mutual_spaces: Id[];
+}
+
+export interface BlockedView {
+  id: Id;
+  name: string;
+  code: string;
+  blocked_at: number;
+}
+
 export interface Snapshot {
   active_relay_only: boolean;
   me: Me;
   profiles: Record<Id, ProfileView | undefined>;
   spaces: SpaceView[];
+  friends: FriendView[];
+  blocked: BlockedView[];
   settings: Settings;
   /** the voice channel we're in, if any */
   voice: { space: Id; channel: Id; muted: boolean; deafened: boolean } | null;
@@ -247,8 +277,21 @@ export interface Commands {
   /** Accepts a "halka:…" invite code. Resolves with the space id once joined. */
   join_space: { args: { code: string }; ret: Id };
   leave_space: { args: { space: Id }; ret: void };
+  transfer_owner: { args: { space: Id; to: Id }; ret: void };
   /** Owner only: ends the halka for every member. */
   delete_space: { args: { space: Id }; ret: void };
+  send_friend_request: { args: { target: string }; ret: Id };
+  accept_friend: { args: { member: Id }; ret: void };
+  remove_friend: { args: { member: Id }; ret: void };
+  block_user: { args: { member: Id; nameHint?: string | null }; ret: void };
+  unblock_user: { args: { member: Id }; ret: void };
+  open_dm_with: { args: { peer: Id }; ret: Id };
+  invite_peer_to_space: { args: { space: Id; peer: Id }; ret: void };
+  clear_channel_history: { args: { space: Id; channel: Id }; ret: void };
+  leave_channel: { args: { space: Id; channel: Id }; ret: void };
+  rejoin_channel: { args: { space: Id; channel: Id }; ret: void };
+  mark_channel_read: { args: { space: Id; channel: Id }; ret: void };
+  mark_space_read: { args: { space: Id }; ret: void };
   /** Owner only, one-way: members may connect only through relays. Revokes existing invites. */
   require_relay: { args: { space: Id }; ret: void };
   rename_space: { args: { space: Id; name: string }; ret: void };

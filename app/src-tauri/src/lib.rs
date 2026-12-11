@@ -81,6 +81,71 @@ fn leave_space(n: State<Node>, space: Id) -> R<()> {
 }
 
 #[tauri::command(async)]
+fn transfer_owner(n: State<Node>, space: Id, to: Id) -> R<()> {
+    n.transfer_owner(space, to).map_err(e)
+}
+
+#[tauri::command(async)]
+fn send_friend_request(n: State<Node>, target: String) -> R<Id> {
+    n.send_friend_request(&target).map_err(e)
+}
+
+#[tauri::command(async)]
+fn accept_friend(n: State<Node>, member: Id) -> R<()> {
+    n.accept_friend(member).map_err(e)
+}
+
+#[tauri::command(async)]
+fn remove_friend(n: State<Node>, member: Id) -> R<()> {
+    n.remove_friend(member).map_err(e)
+}
+
+#[tauri::command(async)]
+fn block_user(n: State<Node>, member: Id, name_hint: Option<String>) -> R<()> {
+    n.block_user(member, name_hint).map_err(e)
+}
+
+#[tauri::command(async)]
+fn unblock_user(n: State<Node>, member: Id) -> R<()> {
+    n.unblock_user(member).map_err(e)
+}
+
+#[tauri::command(async)]
+fn open_dm_with(n: State<Node>, peer: Id) -> R<Id> {
+    n.open_dm_with(peer).map_err(e)
+}
+
+#[tauri::command(async)]
+fn invite_peer_to_space(n: State<Node>, space: Id, peer: Id) -> R<()> {
+    n.invite_peer_to_space(space, peer).map_err(e)
+}
+
+#[tauri::command(async)]
+fn clear_channel_history(n: State<Node>, space: Id, channel: Id) -> R<()> {
+    n.clear_channel_history(space, channel).map_err(e)
+}
+
+#[tauri::command(async)]
+fn leave_channel(n: State<Node>, space: Id, channel: Id) -> R<()> {
+    n.leave_channel(space, channel).map_err(e)
+}
+
+#[tauri::command(async)]
+fn rejoin_channel(n: State<Node>, space: Id, channel: Id) -> R<()> {
+    n.rejoin_channel(space, channel).map_err(e)
+}
+
+#[tauri::command(async)]
+fn mark_channel_read(n: State<Node>, space: Id, channel: Id) -> R<()> {
+    n.mark_channel_read(space, channel).map_err(e)
+}
+
+#[tauri::command(async)]
+fn mark_space_read(n: State<Node>, space: Id) -> R<()> {
+    n.mark_space_read(space).map_err(e)
+}
+
+#[tauri::command(async)]
 fn rename_space(n: State<Node>, space: Id, name: String) -> R<()> {
     n.op(
         space,
@@ -922,6 +987,19 @@ pub fn run() {
             create_dm,
             join_space,
             leave_space,
+            transfer_owner,
+            send_friend_request,
+            accept_friend,
+            remove_friend,
+            block_user,
+            unblock_user,
+            open_dm_with,
+            invite_peer_to_space,
+            clear_channel_history,
+            leave_channel,
+            rejoin_channel,
+            mark_channel_read,
+            mark_space_read,
             rename_space,
             create_invite,
             revoke_invite,

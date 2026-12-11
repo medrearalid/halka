@@ -234,6 +234,11 @@ impl State {
                 ensure!(*a == self.owner, "bunu yalnızca kurucu yapabilir");
                 self.is_dm = true;
             }
+            OpBody::TransferOwner { to } => {
+                ensure!(*a == self.owner, "kuruculuğu yalnızca kurucu devredebilir");
+                ensure!(*to != *a && self.is_member(to), "bu üye halkada değil");
+                self.owner = *to;
+            }
             OpBody::CreateChannel {
                 name,
                 kind,

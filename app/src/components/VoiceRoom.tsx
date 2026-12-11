@@ -203,28 +203,33 @@ function SeatStrip({ space, channel, meId, joined }: { space: SpaceView; channel
       {seats.map(({ id }) => {
         if (id === meId && !joined) return null;
         const m = memberOf(space, id);
-        return m ? <MiniSeat key={id} m={m} space={space.id} /> : null;
+        return m ? <MiniSeat key={id} m={m} space={space} /> : null;
       })}
     </div>
   );
 }
 
-function MiniSeat({ m, space }: { m: MemberView; space: Id }) {
+function MiniSeat({ m, space }: { m: MemberView; space: SpaceView }) {
   return (
-    <button
-      type="button"
-      aria-label={`${m.name} profili`}
-      aria-haspopup="dialog"
-      className="flex shrink-0 items-center gap-1.5 rounded-full border border-line bg-paper-0/70 py-0.5 pr-2.5 pl-1 transition-colors hover:border-line-2 hover:bg-paper-2"
-      onClick={(e) => useApp.getState().openProfile(m.id, space, e.currentTarget)}
-    >
-      <OrbAvatar id={m.id} name={m.name} size={26} muted={m.voice?.muted} deafened={m.voice?.deafened} live mini />
-      <span className="text-xs text-ink-2">{m.name}</span>
-      {m.conn !== "self" && m.conn !== "none" && (
-        <Wifi className={cn("size-3", m.conn === "direct" ? "text-live" : "text-warn")} />
-      )}
-      {m.voice?.muted && <MicOff className="size-3 text-danger" />}
-    </button>
+    <ContextMenu>
+      <ContextMenuTrigger asChild>
+        <button
+          type="button"
+          aria-label={`${m.name} profili`}
+          aria-haspopup="dialog"
+          className="flex shrink-0 items-center gap-1.5 rounded-full border border-line bg-paper-0/70 py-0.5 pr-2.5 pl-1 transition-colors hover:border-line-2 hover:bg-paper-2"
+          onClick={(e) => useApp.getState().openProfile(m.id, space.id, e.currentTarget)}
+        >
+          <OrbAvatar id={m.id} name={m.name} size={26} muted={m.voice?.muted} deafened={m.voice?.deafened} live mini />
+          <span className="text-xs text-ink-2">{m.name}</span>
+          {m.conn !== "self" && m.conn !== "none" && (
+            <Wifi className={cn("size-3", m.conn === "direct" ? "text-live" : "text-warn")} />
+          )}
+          {m.voice?.muted && <MicOff className="size-3 text-danger" />}
+        </button>
+      </ContextMenuTrigger>
+      <MemberMenuContent space={space} m={m} />
+    </ContextMenu>
   );
 }
 

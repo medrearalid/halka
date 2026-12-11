@@ -10,6 +10,7 @@ use crate::msg::SignedMsg;
 use crate::op::SignedOp;
 
 pub const ALPN: &[u8] = b"halka/1";
+pub const SOCIAL_ALPN: &[u8] = b"halka/social/1";
 pub const MAX_FRAME: usize = 1 << 20;
 pub const MAX_HELLO: usize = 16 * 1024;
 /// Datagram tags.
@@ -116,6 +117,54 @@ pub enum Frame {
     },
     /// Child watcher requests direct delivery from the sharer if its forwarding parent fails.
     WatchDirect,
+    /// Social extension frames over an existing `halka/1` peer connection (appended last for compat).
+    FriendReq {
+        name: String,
+        orb_color: u32,
+        bio: String,
+    },
+    FriendAccept {
+        name: String,
+        orb_color: u32,
+        bio: String,
+    },
+    FriendRemove,
+    DmInvite {
+        space_name: String,
+        code: String,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum SocialPacket {
+    FriendReq {
+        name: String,
+        orb_color: u32,
+        bio: String,
+        relay: bool,
+    },
+    FriendAccept {
+        name: String,
+        orb_color: u32,
+        bio: String,
+    },
+    FriendRemove,
+    DmInvite {
+        space_name: String,
+        code: String,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum SocialReply {
+    Pending,
+    Accepted {
+        name: String,
+        orb_color: u32,
+        bio: String,
+    },
+    Rejected,
+    Ok,
 }
 
 pub async fn write_frame(s: &mut SendStream, f: &Frame) -> Result<()> {

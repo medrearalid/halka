@@ -47,6 +47,39 @@ const PEERS: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("peers");
 const READ: TableDefinition<&[u8], u64> = TableDefinition::new("read");
 const PROFILES: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("profiles");
 const PROFILE_PHOTOS: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("profile_photos");
+/// member id -> postcard(StoredFriend)
+const FRIENDS: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("friends");
+/// member id -> postcard(StoredBlocked)
+const BLOCKED: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("blocked");
+/// space ++ channel -> ()  locally left channels (hidden and skipped in reconciliation)
+const LEFT_CHANNELS: TableDefinition<&[u8], ()> = TableDefinition::new("left_channels");
+/// space ++ channel -> min_ts_ms  messages older than this are skipped after local clear
+const CHAN_CUTOFFS: TableDefinition<&[u8], u64> = TableDefinition::new("chan_cutoffs");
+/// peer(32) ++ space(32) -> invite code string for offline DM/space invite delivery
+const PENDING_DM_INVITES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("pending_dm_invites");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FriendStatus {
+    PendingIn,
+    PendingOut,
+    Accepted,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoredFriend {
+    pub status: FriendStatus,
+    pub name: String,
+    pub orb_color: u32,
+    pub bio: String,
+    pub relay: bool,
+    pub updated_at: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoredBlocked {
+    pub name: String,
+    pub blocked_at: u64,
+}
 
 const VAULT_VERSION: &str = "vault_v";
 const VAULT_MASTER: &str = "vault_master";
@@ -278,6 +311,11 @@ impl Store {
             w.open_table(READ)?;
             w.open_table(PROFILES)?;
             w.open_table(PROFILE_PHOTOS)?;
+            w.open_table(FRIENDS)?;
+            w.open_table(BLOCKED)?;
+            w.open_table(LEFT_CHANNELS)?;
+            w.open_table(CHAN_CUTOFFS)?;
+            w.open_table(PENDING_DM_INVITES)?;
             Tx::open(&w)?;
         }
         w.commit()?;
@@ -565,9 +603,190 @@ impl Store {
                 .retain_in(start.as_slice()..end.as_slice(), |_, _| false)?;
             w.open_table(READ)?
                 .retain_in(start.as_slice()..end.as_slice(), |_, _| false)?;
+            w.open_table(LEFT_CHANNELS)?
+                .retain_in(start.as_slice()..end.as_slice(), |_, _| false)?;
+            w.open_table(CHAN_CUTOFFS)?
+                .retain_in(start.as_slice()..end.as_slice(), |_, _| false)?;
         }
         w.commit()?;
         self.finish(gone);
+        Ok(())
+    }
+
+    /// Purge all local messages, attachments and read state of one channel (privacy on leave/clear).
+    pub fn clear_channel(&self, space: &Id, channel: &Id) -> Result<Vec<(Id, Id, Id)>> {
+        let p = chan_prefix(space, channel);
+        let end = prefix_end(&p);
+        let ids: Vec<Id> = {
+            let r = self.db.begin_read()?;
+            let t = r.open_table(MSG_SYNC)?;
+            let mut v = Vec::new();
+            for kv in t.range(p.as_slice()..end.as_slice())? {
+                v.push(Id(kv?.0.value()[72..104].try_into()?));
+            }
+            v
+        };
+        let mut gone = Gone::default();
+        let w = self.db.begin_write()?;
+        {
+            let mut tx = Tx::open(&w)?;
+            for id in &ids {
+                tx.purge(id, &mut gone)?;
+                if let Some(v) = tx.idx.remove(&id.0)?.map(|g| g.value().to_vec())
+                    && let Ok(s) = unpack(&self.vault, &v)
+                    && let Ok(m) = postcard::from_bytes::<Msg>(&s.bytes)
+                    && let MsgBody::Delete { target } = m.body
+                {
+                    tx.deleted.remove(&target.0)?;
+                    tx.held.remove(key(&[&target.0, &id.0]).as_slice())?;
+                }
+            }
+            tx.msgs.retain_in(p.as_slice()..end.as_slice(), |_, _| false)?;
+            tx.sync.retain_in(p.as_slice()..end.as_slice(), |_, _| false)?;
+            drop(tx);
+            w.open_table(READ)?.remove(p.as_slice())?;
+        }
+        w.commit()?;
+        let removed = std::mem::take(&mut gone.msgs);
+        self.finish(gone);
+        Ok(removed)
+    }
+
+    pub fn load_friends(&self) -> Result<std::collections::HashMap<Id, StoredFriend>> {
+        let r = self.db.begin_read()?;
+        let mut out = std::collections::HashMap::new();
+        for kv in r.open_table(FRIENDS)?.iter()? {
+            let (k, v) = kv?;
+            if let Ok(rec) = postcard::from_bytes::<StoredFriend>(v.value()) {
+                out.insert(Id(*k.value()), rec);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn put_friend(&self, member: Id, rec: &StoredFriend) -> Result<()> {
+        let b = postcard::to_stdvec(rec)?;
+        let w = self.db.begin_write()?;
+        w.open_table(FRIENDS)?.insert(&member.0, b.as_slice())?;
+        w.commit()?;
+        Ok(())
+    }
+
+    pub fn remove_friend(&self, member: &Id) -> Result<()> {
+        let w = self.db.begin_write()?;
+        w.open_table(FRIENDS)?.remove(&member.0)?;
+        w.commit()?;
+        Ok(())
+    }
+
+    pub fn load_blocked(&self) -> Result<std::collections::HashMap<Id, StoredBlocked>> {
+        let r = self.db.begin_read()?;
+        let mut out = std::collections::HashMap::new();
+        for kv in r.open_table(BLOCKED)?.iter()? {
+            let (k, v) = kv?;
+            if let Ok(rec) = postcard::from_bytes::<StoredBlocked>(v.value()) {
+                out.insert(Id(*k.value()), rec);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn put_blocked(&self, member: Id, rec: &StoredBlocked) -> Result<()> {
+        let b = postcard::to_stdvec(rec)?;
+        let w = self.db.begin_write()?;
+        w.open_table(BLOCKED)?.insert(&member.0, b.as_slice())?;
+        w.commit()?;
+        Ok(())
+    }
+
+    pub fn remove_blocked(&self, member: &Id) -> Result<()> {
+        let w = self.db.begin_write()?;
+        w.open_table(BLOCKED)?.remove(&member.0)?;
+        w.commit()?;
+        Ok(())
+    }
+
+    pub fn load_left_channels(&self) -> Result<std::collections::BTreeSet<(Id, Id)>> {
+        let r = self.db.begin_read()?;
+        let mut out = std::collections::BTreeSet::new();
+        for kv in r.open_table(LEFT_CHANNELS)?.iter()? {
+            let (k, _) = kv?;
+            let bytes = k.value();
+            if bytes.len() == 64 {
+                out.insert((Id(bytes[..32].try_into()?), Id(bytes[32..64].try_into()?)));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn set_channel_left(&self, space: &Id, channel: &Id, left: bool) -> Result<()> {
+        let k = chan_prefix(space, channel);
+        let w = self.db.begin_write()?;
+        {
+            let mut t = w.open_table(LEFT_CHANNELS)?;
+            if left {
+                t.insert(k.as_slice(), ())?;
+            } else {
+                t.remove(k.as_slice())?;
+            }
+        }
+        w.commit()?;
+        Ok(())
+    }
+
+    pub fn load_cutoffs(&self) -> Result<std::collections::HashMap<(Id, Id), u64>> {
+        let r = self.db.begin_read()?;
+        let mut out = std::collections::HashMap::new();
+        for kv in r.open_table(CHAN_CUTOFFS)?.iter()? {
+            let (k, v) = kv?;
+            let bytes = k.value();
+            if bytes.len() == 64 {
+                out.insert(
+                    (Id(bytes[..32].try_into()?), Id(bytes[32..64].try_into()?)),
+                    v.value(),
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn set_cutoff(&self, space: &Id, channel: &Id, ts: u64) -> Result<()> {
+        let k = chan_prefix(space, channel);
+        let w = self.db.begin_write()?;
+        w.open_table(CHAN_CUTOFFS)?.insert(k.as_slice(), ts)?;
+        w.commit()?;
+        Ok(())
+    }
+
+    pub fn load_pending_dm_invites(&self) -> Result<std::collections::HashMap<(Id, Id), (String, String)>> {
+        let r = self.db.begin_read()?;
+        let mut out = std::collections::HashMap::new();
+        for kv in r.open_table(PENDING_DM_INVITES)?.iter()? {
+            let (k, v) = kv?;
+            let kb = k.value();
+            if kb.len() == 64
+                && let Ok(pair) = postcard::from_bytes::<(String, String)>(v.value())
+            {
+                out.insert((Id(kb[..32].try_into()?), Id(kb[32..64].try_into()?)), pair);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn put_pending_dm_invite(&self, peer: &Id, space: &Id, space_name: &str, code: &str) -> Result<()> {
+        let k = key(&[&peer.0, &space.0]);
+        let v = postcard::to_stdvec(&(space_name.to_string(), code.to_string()))?;
+        let w = self.db.begin_write()?;
+        w.open_table(PENDING_DM_INVITES)?.insert(k.as_slice(), v.as_slice())?;
+        w.commit()?;
+        Ok(())
+    }
+
+    pub fn remove_pending_dm_invite(&self, peer: &Id, space: &Id) -> Result<()> {
+        let k = key(&[&peer.0, &space.0]);
+        let w = self.db.begin_write()?;
+        w.open_table(PENDING_DM_INVITES)?.remove(k.as_slice())?;
+        w.commit()?;
         Ok(())
     }
 
@@ -1040,6 +1259,31 @@ mod tests {
             .map(|(_, id)| id)
             .collect();
         assert!(ids.contains(&d.id()) && ids.contains(&keep.id()) && !ids.contains(&t.id()) && !ids.contains(&e.id()));
+    }
+
+    #[test]
+    fn clear_channel_shreds_only_target_channel() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("halka.redb");
+        let s = Store::open(&path).unwrap();
+        let k = iroh::SecretKey::generate();
+        let (space, ch1, ch2) = (Id([1; 32]), Id([2; 32]), Id([3; 32]));
+        let mk = |ch: Id, ts: u64, body: MsgBody| {
+            let m = Msg { space, channel: ch, author: k.public().into(), ts, body };
+            (SignedMsg::sign(&k, &m).unwrap(), m)
+        };
+        let (m1, mm1) = mk(ch1, 100, MsgBody::Text { text: "SILINECEK-CH1-DATA".into(), reply_to: None });
+        let (m2, mm2) = mk(ch2, 100, MsgBody::Text { text: "KALACAK-CH2-DATA".into(), reply_to: None });
+        s.put_msg(&m1, &mm1, false).unwrap();
+        s.put_msg(&m2, &mm2, false).unwrap();
+        s.mark_read(&space, &ch1, 100).unwrap();
+
+        let removed = s.clear_channel(&space, &ch1).unwrap();
+        assert_eq!(removed.len(), 1);
+        assert!(s.msg_view(&m1.id()).unwrap().is_none());
+        assert!(s.page(&space, &ch1, None, 10).unwrap().is_empty());
+        assert_eq!(s.msg_view(&m2.id()).unwrap().unwrap().text, "KALACAK-CH2-DATA");
+        assert!(s.sync_items(&space, &ch1, 0, u64::MAX).unwrap().is_empty());
     }
 }
 

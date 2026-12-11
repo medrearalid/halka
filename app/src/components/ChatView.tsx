@@ -6,9 +6,11 @@ import { has, memberOf, nameOf } from "@/lib/space";
 import { dayLabel, full, hhmm } from "@/lib/time";
 import { copy, fail } from "@/lib/actions";
 import { cn } from "@/lib/utils";
+import { ContextMenu, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Avatar, Empty, IconBtn } from "./common";
 import { AttachmentChips, ExpiryChip, MAX_ATTACHMENTS, MessageFiles, TimerMenu, upload, type Att } from "./Attachments";
+import { MessageContextMenuContent } from "./ContextMenus";
 
 const MAX_LEN = 4000;
 const GROUP_MS = 5 * 60_000;
@@ -306,6 +308,8 @@ const MessageRow = memo(function MessageRow({
 }) {
   const author = memberOf(space, m.author);
   const name = author?.name ?? nameOf(space, m.author);
+  const blocked = useApp((s) => s.snap?.blocked.some((b) => b.id === m.author) ?? false);
+  const [revealBlocked, setRevealBlocked] = useState(false);
   const [confirmDel, setConfirmDel] = useState(false);
   useEffect(() => {
     if (!confirmDel) return;
@@ -313,94 +317,117 @@ const MessageRow = memo(function MessageRow({
     return () => clearTimeout(t);
   }, [confirmDel]);
 
+  if (blocked && !revealBlocked) {
+    return (
+      <div className={cn("flex items-center justify-between gap-2 px-4 py-1 text-2xs text-ink-3 hover:bg-paper-2/40", head && "mt-2")}>
+        <span>Engellenen bir kullanıcının mesajı gizlendi.</span>
+        <button type="button" onClick={() => setRevealBlocked(true)} className="text-copper hover:underline">
+          Göster
+        </button>
+      </div>
+    );
+  }
+
   return (
-    <div data-mid={m.id} className={cn("group relative flex hover:bg-paper-2/60", dense ? "gap-2 px-3" : "gap-2.5 px-4", head ? (dense ? "mt-2 pt-0.5" : "mt-2.5 pt-0.5") : "")}>
-      <div className={cn("shrink-0", dense ? "w-[22px]" : "w-7")}>
-        {head ? (
-          <Avatar id={m.author} name={name} size={dense ? 22 : 28} className={m.reply_to ? "mt-[20px]" : "mt-0.5"} />
-        ) : (
-          !dense && <span className="num block pt-[3px] text-right text-[10px] leading-4 text-ink-3 opacity-0 group-hover:opacity-100">{hhmm(m.ts)}</span>
-        )}
-      </div>
-      <div className="min-w-0 flex-1 pb-px">
-        {reply !== null || m.reply_to ? (
-          <button
-            onClick={() => m.reply_to && onJump(m.reply_to)}
-            className="mb-0.5 flex max-w-full items-center gap-1.5 text-left text-xs text-ink-3 hover:text-ink-2"
-          >
-            <CornerUpLeft className="size-3 shrink-0" />
-            {reply ? (
-              <>
-                <span className="shrink-0 font-medium text-ink-2">{nameOf(space, reply.author)}</span>
-                <span className="truncate">{reply.text || reply.files.map((f) => f.name).join(", ")}</span>
-              </>
+    <ContextMenu>
+      <ContextMenuTrigger asChild>
+        <div data-mid={m.id} className={cn("group relative flex hover:bg-paper-2/60", dense ? "gap-2 px-3" : "gap-2.5 px-4", head ? (dense ? "mt-2 pt-0.5" : "mt-2.5 pt-0.5") : "")}>
+          <div className={cn("shrink-0", dense ? "w-[22px]" : "w-7")}>
+            {head ? (
+              <Avatar id={m.author} name={name} size={dense ? 22 : 28} className={m.reply_to ? "mt-[20px]" : "mt-0.5"} />
             ) : (
-              <span>kaybolmuş ya da daha eski bir mesaja yanıt</span>
+              !dense && <span className="num block pt-[3px] text-right text-[10px] leading-4 text-ink-3 opacity-0 group-hover:opacity-100">{hhmm(m.ts)}</span>
             )}
-          </button>
-        ) : null}
-        {head && (
-          <div className="flex items-baseline gap-2">
-            {author ? (
-              <button
-                type="button"
-                aria-haspopup="dialog"
-                onClick={(e) => useApp.getState().openProfile(m.author, space.id, e.currentTarget)}
-                className="rounded-sm text-left text-[13px] font-medium tracking-tight text-ink-1 hover:underline"
-              >{name}</button>
-            ) : <span className="text-[13px] font-medium tracking-tight text-ink-1">{name}</span>}
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <span className="num text-2xs text-ink-3">{hhmm(m.ts)}</span>
-              </TooltipTrigger>
-              <TooltipContent>{full(m.ts)}</TooltipContent>
-            </Tooltip>
-            {m.expires !== null && <ExpiryChip at={m.expires} />}
           </div>
-        )}
-        {editing ? (
-          <EditBox m={m} onDone={() => setEditing(null)} />
-        ) : (
-          (m.text || m.edited || (!head && m.expires !== null)) && (
-            <div className="text-[13px] leading-[1.5] break-words whitespace-pre-wrap text-ink-1" data-selectable>
-              <RichText text={m.text} />
-              {m.edited && <span className="ml-1 text-2xs text-ink-3">(düzenlendi)</span>}
-              {!head && m.expires !== null && (
-                <span className="ml-1.5 align-baseline">
-                  <ExpiryChip at={m.expires} />
-                </span>
-              )}
-            </div>
-          )
-        )}
-        <MessageFiles m={m} space={space} dense={dense} />
-      </div>
-      {!editing && (
-        <div className="absolute -top-3 right-3 z-10 hidden items-center rounded-md border border-line-2 bg-paper-2 p-0.5 shadow-pop group-hover:flex group-focus-within:flex">
-          <ToolBtn label="Yanıtla" onClick={() => onReply(m)}>
-            <CornerUpLeft />
-          </ToolBtn>
-          {mine && m.text && (
-            <ToolBtn label="Düzenle" onClick={() => setEditing(m.id)}>
-              <Pencil />
-            </ToolBtn>
-          )}
-          {canDelete &&
-            (confirmDel ? (
+          <div className="min-w-0 flex-1 pb-px">
+            {reply !== null || m.reply_to ? (
               <button
-                onClick={() => void call("delete_message", { space: space.id, message: m.id }).catch(fail)}
-                className="h-6 rounded-[4px] bg-danger-soft px-2 text-2xs font-medium text-danger"
+                onClick={() => m.reply_to && onJump(m.reply_to)}
+                className="mb-0.5 flex max-w-full items-center gap-1.5 text-left text-xs text-ink-3 hover:text-ink-2"
               >
-                Silinsin mi?
+                <CornerUpLeft className="size-3 shrink-0" />
+                {reply ? (
+                  <>
+                    <span className="shrink-0 font-medium text-ink-2">{nameOf(space, reply.author)}</span>
+                    <span className="truncate">{reply.text || reply.files.map((f) => f.name).join(", ")}</span>
+                  </>
+                ) : (
+                  <span>kaybolmuş ya da daha eski bir mesaja yanıt</span>
+                )}
               </button>
+            ) : null}
+            {head && (
+              <div className="flex items-baseline gap-2">
+                {author ? (
+                  <button
+                    type="button"
+                    aria-haspopup="dialog"
+                    onClick={(e) => useApp.getState().openProfile(m.author, space.id, e.currentTarget)}
+                    className="rounded-sm text-left text-[13px] font-medium tracking-tight text-ink-1 hover:underline"
+                  >{name}</button>
+                ) : <span className="text-[13px] font-medium tracking-tight text-ink-1">{name}</span>}
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <span className="num text-2xs text-ink-3">{hhmm(m.ts)}</span>
+                  </TooltipTrigger>
+                  <TooltipContent>{full(m.ts)}</TooltipContent>
+                </Tooltip>
+                {m.expires !== null && <ExpiryChip at={m.expires} />}
+              </div>
+            )}
+            {editing ? (
+              <EditBox m={m} onDone={() => setEditing(null)} />
             ) : (
-              <ToolBtn label="Sil" onClick={() => setConfirmDel(true)} danger>
-                <Trash2 />
+              (m.text || m.edited || (!head && m.expires !== null)) && (
+                <div className="text-[13px] leading-[1.5] break-words whitespace-pre-wrap text-ink-1" data-selectable>
+                  <RichText text={m.text} />
+                  {m.edited && <span className="ml-1 text-2xs text-ink-3">(düzenlendi)</span>}
+                  {!head && m.expires !== null && (
+                    <span className="ml-1.5 align-baseline">
+                      <ExpiryChip at={m.expires} />
+                    </span>
+                  )}
+                </div>
+              )
+            )}
+            <MessageFiles m={m} space={space} dense={dense} />
+          </div>
+          {!editing && (
+            <div className="absolute -top-3 right-3 z-10 hidden items-center rounded-md border border-line-2 bg-paper-2 p-0.5 shadow-pop group-hover:flex group-focus-within:flex">
+              <ToolBtn label="Yanıtla" onClick={() => onReply(m)}>
+                <CornerUpLeft />
               </ToolBtn>
-            ))}
+              {mine && m.text && (
+                <ToolBtn label="Düzenle" onClick={() => setEditing(m.id)}>
+                  <Pencil />
+                </ToolBtn>
+              )}
+              {canDelete &&
+                (confirmDel ? (
+                  <button
+                    onClick={() => void call("delete_message", { space: space.id, message: m.id }).catch(fail)}
+                    className="h-6 rounded-[4px] bg-danger-soft px-2 text-2xs font-medium text-danger"
+                  >
+                    Silinsin mi?
+                  </button>
+                ) : (
+                  <ToolBtn label="Sil" onClick={() => setConfirmDel(true)} danger>
+                    <Trash2 />
+                  </ToolBtn>
+                ))}
+            </div>
+          )}
         </div>
-      )}
-    </div>
+      </ContextMenuTrigger>
+      <MessageContextMenuContent
+        space={space}
+        m={m}
+        mine={mine}
+        canDelete={canDelete}
+        onReply={onReply}
+        onEdit={(id) => setEditing(id)}
+      />
+    </ContextMenu>
   );
 });
 

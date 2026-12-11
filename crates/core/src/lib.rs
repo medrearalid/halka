@@ -9,6 +9,7 @@ pub mod node;
 pub mod op;
 pub mod perm;
 mod profile;
+pub mod social;
 pub mod space;
 pub mod store;
 pub mod vault;

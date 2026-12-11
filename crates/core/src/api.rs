@@ -17,6 +17,7 @@ pub struct Me {
     pub id: Id,
     pub name: String,
     pub code: String,
+    pub friend_code: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -30,6 +31,7 @@ pub struct ChannelView {
     pub unread: u32,
     /// Default message lifetime; senders may only shorten it.
     pub ttl_ms: Option<u32>,
+    pub left: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -238,12 +240,47 @@ pub struct MyVoice {
     pub deafened: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FriendStatusView {
+    Accepted,
+    PendingIn,
+    PendingOut,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FriendView {
+    pub id: Id,
+    pub name: String,
+    pub code: String,
+    pub status: FriendStatusView,
+    pub online: bool,
+    pub conn: ConnKind,
+    pub rtt_ms: Option<u32>,
+    pub relay_reason: Option<RelayReason>,
+    pub link: Option<crate::wire::Link>,
+    pub bio: String,
+    pub orb_color: u32,
+    pub photo: Option<Id>,
+    pub mutual_spaces: Vec<Id>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BlockedView {
+    pub id: Id,
+    pub name: String,
+    pub code: String,
+    pub blocked_at: u64,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Snapshot {
     pub active_relay_only: bool,
     pub profiles: std::collections::HashMap<Id, ProfileView>,
     pub me: Me,
     pub spaces: Vec<SpaceView>,
+    pub friends: Vec<FriendView>,
+    pub blocked: Vec<BlockedView>,
     pub settings: Settings,
     pub voice: Option<MyVoice>,
     pub online: bool,

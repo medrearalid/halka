@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { Hash, HeadphoneOff, Mic, MicOff, MonitorUp, PhoneOff, Plus, Settings, Settings2, Ticket, UserPlus, Users, Volume2, Headphones } from "lucide-react";
 import { useApp } from "@/state/store";
-import { has } from "@/lib/space";
+import { has, spaceDisplayName } from "@/lib/space";
 import { DEAFEN_SHORTCUT, MUTE_SHORTCUT } from "@/lib/shortcutLabels";
 import { joinVoice, leaveVoice, shareScreen, toggleDeafen, toggleMute } from "@/lib/actions";
 import { CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList, CommandShortcut } from "@/components/ui/command";
@@ -74,26 +74,29 @@ export function CommandPalette() {
             Davetle katıl
           </Item>
         </CommandGroup>
-        {ordered.map((s) => (
-          <CommandGroup key={s.id} heading={s.name}>
-            {s.id !== spaceId && (
-              <Item icon={<SpaceGlyph space={s} size={14} />} onSelect={run(() => select(s.id))} value={`halka ${s.name}`}>
-                {s.name} halkasına geç
-              </Item>
-            )}
-            {s.channels.map((c) => (
-              <Item
-                key={c.id}
-                icon={c.kind === "text" ? <Hash /> : <Volume2 />}
-                onSelect={run(() => (c.kind === "voice" ? void joinVoice(s.id, c.id) : select(s.id, c.id)))}
-                value={`${s.name} ${c.name} ${c.id}`}
-                hint={c.kind === "voice" ? (c.voice.length ? `${c.voice.length} kişi · katıl` : "katıl") : c.unread ? `${c.unread} yeni` : undefined}
-              >
-                {c.name}
-              </Item>
-            ))}
-          </CommandGroup>
-        ))}
+        {ordered.map((s) => {
+          const title = spaceDisplayName(s, snap.me.id);
+          return (
+            <CommandGroup key={s.id} heading={title}>
+              {s.id !== spaceId && (
+                <Item icon={<SpaceGlyph space={s} size={14} />} onSelect={run(() => select(s.id))} value={`halka ${title}`}>
+                  {title} alanına geç
+                </Item>
+              )}
+              {s.channels.filter((c) => !c.left).map((c) => (
+                <Item
+                  key={c.id}
+                  icon={c.kind === "text" ? <Hash /> : <Volume2 />}
+                  onSelect={run(() => (c.kind === "voice" ? void joinVoice(s.id, c.id) : select(s.id, c.id)))}
+                  value={`${title} ${c.name} ${c.id}`}
+                  hint={c.kind === "voice" ? (c.voice.length ? `${c.voice.length} kişi · katıl` : "katıl") : c.unread ? `${c.unread} yeni` : undefined}
+                >
+                  {c.name}
+                </Item>
+              ))}
+            </CommandGroup>
+          );
+        })}
       </CommandList>
     </CommandDialog>
   );

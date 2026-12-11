@@ -2,7 +2,9 @@
 // window.__TAURI_INTERNALS__ is absent, via dynamic import, so it never ships in the Tauri hot path.
 import type { Backend } from "./index";
 import type {
+  BlockedView,
   ChannelView,
+  FriendView,
   Id,
   MemberView,
   MessageView,
@@ -61,7 +63,12 @@ export function createMockBackend(): Backend {
   const params = new URLSearchParams(location.search);
   const fresh = params.has("onboarding");
 
-  const me: Snapshot["me"] = { id: hexId("me-ada"), name: fresh ? "Anonim" : "Ada", code: "KQ4M-7TXA-P2LD" };
+  const me: Snapshot["me"] = {
+    id: hexId("me-ada"),
+    name: fresh ? "Anonim" : "Ada",
+    code: "KQ4M-7TXA-P2LD",
+    friend_code: `halka-kisi:${hexId("me-ada").slice(0, 44)}`,
+  };
   const people: Person[] = [
     { id: me.id, name: me.name, online: true, conn: "self", rtt: null, link: { ms: 31, direct: 3, relay: 2, hidden_ip: false } },
     { id: hexId("deniz"), name: "Deniz", online: true, conn: "direct", rtt: 18, link: { ms: 24, direct: 4, relay: 0, hidden_ip: false } },
@@ -96,6 +103,7 @@ export function createMockBackend(): Backend {
     streams: [],
     unread: 0,
     ttl_ms: null,
+    left: false,
     ...extra,
   });
 
@@ -255,6 +263,50 @@ export function createMockBackend(): Backend {
     if (set.has("admin")) return [...ALL_PERMS];
     return [...set];
   };
+  const friends = new Map<Id, FriendView>(
+    fresh
+      ? []
+      : [
+          [
+            P.deniz,
+            {
+              id: P.deniz,
+              name: "Deniz",
+              code: "DNZ4-9XPL-2KMA",
+              status: "accepted",
+              online: true,
+              conn: "direct",
+              rtt_ms: 18,
+              relay_reason: null,
+              link: people.find((x) => x.id === P.deniz)?.link ?? null,
+              bio: "Genellikle akşamları buradayım.",
+              orb_color: 0x70d5bb,
+              photo: null,
+              mutual_spaces: [],
+            },
+          ],
+          [
+            P.ece,
+            {
+              id: P.ece,
+              name: "Ece Yıldız",
+              code: "ECE8-4QWT-7MNB",
+              status: "pending_in",
+              online: true,
+              conn: "direct",
+              rtt_ms: 31,
+              relay_reason: null,
+              link: people.find((x) => x.id === P.ece)?.link ?? null,
+              bio: "",
+              orb_color: 0xd9925b,
+              photo: null,
+              mutual_spaces: [],
+            },
+          ],
+        ],
+  );
+  const blocked = new Map<Id, BlockedView>();
+
   const snapshot = (): Snapshot => ({
     active_relay_only: activeRelayOnly,
     me: { ...me },
@@ -268,6 +320,11 @@ export function createMockBackend(): Backend {
       my_perms: permsOf(sp),
       channels: structuredClone(sp.channels),
     })),
+    friends: [...friends.values()].map((f) => ({
+      ...f,
+      mutual_spaces: spaces.filter((s) => s.members.some((m) => m.id === f.id)).map((s) => s.id),
+    })),
+    blocked: [...blocked.values()],
     settings: { ...settings, relays: [...settings.relays] },
     voice: voice && { ...voice },
     online: true,
@@ -498,9 +555,148 @@ export function createMockBackend(): Backend {
     },
     leave_space: ({ space }) => {
       const i = spaces.findIndex((x) => x.id === space);
-      if (i >= 0) spaces.splice(i, 1);
+      if (i >= 0) {
+        for (const c of spaces[i].channels) messages.delete(c.id);
+        spaces.splice(i, 1);
+      }
       if (voice?.space === space) voice = null;
       setMyVoice();
+    },
+    transfer_owner: ({ space, to }) => {
+      const s = sp(space);
+      if (s.owner !== me.id) throw "Kuruculuğu yalnızca kurucu devredebilir";
+      s.owner = to;
+      for (const m of s.members) m.is_owner = m.id === to;
+      changed();
+    },
+    send_friend_request: ({ target }) => {
+      const t = String(target).trim();
+      const matched = people.find((p) => p.id === t || `halka-kisi:${p.id.slice(0, 44)}` === t);
+      const id = matched?.id ?? hexId(`friend-${t}`);
+      if (id === me.id) throw "Kendini arkadaş ekleyemezsin";
+      if (blocked.has(id)) throw "Önce engeli kaldır";
+      const existing = friends.get(id);
+      if (existing?.status === "pending_in") {
+        existing.status = "accepted";
+      } else if (!existing) {
+        friends.set(id, {
+          id,
+          name: matched?.name ?? `Kişi ${t.slice(0, 8)}`,
+          code: id.slice(0, 12).toUpperCase().match(/.{4}/g)!.join("-"),
+          status: "pending_out",
+          online: matched?.online ?? false,
+          conn: matched?.conn ?? "none",
+          rtt_ms: matched?.rtt ?? null,
+          relay_reason: null,
+          link: null,
+          bio: "",
+          orb_color: 0x9f76fa,
+          photo: null,
+          mutual_spaces: [],
+        });
+      }
+      changed();
+      return id;
+    },
+    accept_friend: ({ member }) => {
+      const f = friends.get(member);
+      if (!f) throw "Bekleyen istek bulunamadı";
+      f.status = "accepted";
+      changed();
+    },
+    remove_friend: ({ member }) => {
+      friends.delete(member);
+      changed();
+    },
+    block_user: ({ member, nameHint }) => {
+      friends.delete(member);
+      const p = people.find((x) => x.id === member);
+      blocked.set(member, {
+        id: member,
+        name: nameHint || p?.name || member.slice(0, 8),
+        code: member.slice(0, 12).toUpperCase().match(/.{4}/g)!.join("-"),
+        blocked_at: Date.now(),
+      });
+      changed();
+    },
+    unblock_user: ({ member }) => {
+      blocked.delete(member);
+      changed();
+    },
+    open_dm_with: ({ peer }) => {
+      if (blocked.has(peer)) throw "Engellenen kullanıcıya mesaj atılamaz";
+      const existing = spaces.find((s) => s.is_dm && s.members.some((m) => m.id === peer) && s.members.length <= 2);
+      if (existing) return existing.id;
+      const p = people.find((x) => x.id === peer) ?? friends.get(peer);
+      const s: MSpace = {
+        id: newId(),
+        name: p?.name ?? "Özel Sohbet",
+        owner: me.id,
+        is_dm: true,
+        channels: [ch("sohbet", "text"), ch("Sesli Arama", "voice")],
+        roles: [],
+        members: [mkMember(me.id, [], me.id)],
+        bans: [],
+        invites: [],
+      };
+      s.members[0].is_owner = true;
+      if (people.some((x) => x.id === peer)) s.members.push(mkMember(peer, [], me.id));
+      spaces.push(s);
+      messages.set(s.channels[0].id, []);
+      changed();
+      return s.id;
+    },
+    invite_peer_to_space: ({ space, peer }) => {
+      const s = sp(space);
+      if (blocked.has(peer)) throw "Engellenen kullanıcı davet edilemez";
+      if (!s.members.some((m) => m.id === peer) && people.some((x) => x.id === peer)) {
+        s.members.push(mkMember(peer, [], s.owner));
+      }
+      changed();
+    },
+    clear_channel_history: ({ space, channel }) => {
+      const s = sp(space);
+      const c = s.channels.find((x) => x.id === channel);
+      if (!c) throw "Kanal bulunamadı";
+      const list = messages.get(channel) ?? [];
+      if (list.length > 0) {
+        emit("removed", list.map((m) => ({ space, channel, id: m.id })));
+      }
+      messages.set(channel, []);
+      c.unread = 0;
+      changed();
+    },
+    leave_channel: ({ space, channel }) => {
+      const s = sp(space);
+      const c = s.channels.find((x) => x.id === channel);
+      if (!c) throw "Kanal bulunamadı";
+      if (voice?.channel === channel) voice = null;
+      const list = messages.get(channel) ?? [];
+      if (list.length > 0) {
+        emit("removed", list.map((m) => ({ space, channel, id: m.id })));
+      }
+      messages.set(channel, []);
+      c.unread = 0;
+      c.left = true;
+      setMyVoice();
+    },
+    rejoin_channel: ({ space, channel }) => {
+      const s = sp(space);
+      const c = s.channels.find((x) => x.id === channel);
+      if (!c) throw "Kanal bulunamadı";
+      c.left = false;
+      changed();
+    },
+    mark_channel_read: ({ space, channel }) => {
+      const c = sp(space).channels.find((x) => x.id === channel);
+      if (c) {
+        c.unread = 0;
+        changed();
+      }
+    },
+    mark_space_read: ({ space }) => {
+      for (const c of sp(space).channels) c.unread = 0;
+      changed();
     },
     delete_space: ({ space }) => {
       const s = sp(space);
